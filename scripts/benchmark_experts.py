@@ -1,30 +1,40 @@
-"""Benchmark the course's hand-coded experts in head-to-head 4-kart races.
+"""Benchmark the course's hand-coded experts in 4-kart races, all actions enabled.
 
-For every track, every group of 4 teams (out of --teams) races --seeds times,
-with all actions enabled. One CSV row per (race, team) is written as the races
-finish, then a summary is printed (mean rank, finish rate, errors, pairwise
-win rate). The analysis notebook reads the CSV.
+Two kinds of opponents (--opponents):
+
+- ``experts``: head-to-head. For every track, every group of 4 teams (out of
+  --teams) races --seeds times. Output: results/experts_benchmark.csv.
+- ``ai``: each expert alone against 3 SuperTuxKart AI karts (--difficulty),
+  on every track, --seeds times. The same race seed is used for every team on
+  a track, so they face the same start. This is the setting of the DAgger
+  training and evaluation (stk_common.envs.make_env). Output:
+  results/experts_vs_ai.csv.
+
+One CSV row per (race, team) is written as the races finish, then a summary is
+printed (mean rank, finish rate, errors, and the pairwise win rate in
+``experts`` mode). The analysis notebook reads the CSV.
 
 Run from the repository root:
 
     uv run python scripts/benchmark_experts.py --tracks abyss --seeds 1   # quick trial
-    uv run python scripts/benchmark_experts.py                            # full run
+    uv run python scripts/benchmark_experts.py                            # head-to-head
+    uv run python scripts/benchmark_experts.py --opponents ai             # each expert vs 3 AI karts
 """
 
 import argparse
 import csv
-import importlib
 import itertools
-import os
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_COURSE_SRC = ROOT.parent / "tme" / "pystk_project" / "src"
-NUM_KARTS = 4  # As on ML-Arena (scripts/check_submission.py)
+# Shared training code (src/stk_common), without having to set PYTHONPATH
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from stk_common import DEFAULT_COURSE_SRC, ROOT  # noqa: E402
+from stk_common.envs import MAX_EPISODE_STEPS, NUM_KARTS  # noqa: E402
+from stk_common.experts import load_expert_class, use_course_agents  # noqa: E402
 
 FIELDS = [
     "track", "seed", "group", "team", "rank", "finished",
@@ -38,13 +48,11 @@ IDLE_ACTION = {
 }
 
 
-def load_expert_class(team: int):
-    module = importlib.import_module(f"agents.team{team}.agent{team}")
-    return getattr(module, f"Agent{team}")
+def run_race(env, teams, expert_classes, track, seed, max_steps=MAX_EPISODE_STEPS):
+    """One race: agent i (key str(i)) is driven by ``expert_classes[teams[i]]``.
 
-
-def run_race(env, teams, expert_classes, track, seed, max_steps):
-    """One race: agent i (key str(i)) is driven by teams[i]."""
+    Returns one dict per agent (rank, finished, finish_step, errors, ...).
+    """
     env.unwrapped.default_track = track  # Read by reset() and by Agent3.__init__
     experts = [expert_classes[team](env.unwrapped) for team in teams]
     obs, _ = env.reset(seed=seed)
@@ -94,7 +102,7 @@ def run_race(env, teams, expert_classes, track, seed, max_steps):
     ]
 
 
-def print_summary(rows):
+def print_summary(rows, pairwise: bool = True):
     teams = sorted({r["team"] for r in rows})
     print(f"\n{'team':<8}{'races':>6}{'mean rank':>11}{'finish %':>10}{'errors':>8}")
     summary = []
@@ -109,6 +117,8 @@ def print_summary(rows):
     for rank, team, races, finished, errors in sorted(summary):
         print(f"{team:<8}{races:>6}{rank:>11.2f}{finished:>9.0f}%{errors:>8}")
 
+    if not pairwise:
+        return
     # Pairwise: share of shared races where the row team finished ahead
     races = {}
     for r in rows:
@@ -130,22 +140,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--course-src", type=Path, default=DEFAULT_COURSE_SRC,
                         help="src/ folder of the course repository (pystk_project)")
+    parser.add_argument("--opponents", choices=["experts", "ai"], default="experts",
+                        help="experts: head-to-head groups of 4; ai: each expert vs 3 AI karts")
+    parser.add_argument("--difficulty", type=int, default=2,
+                        help="AI karts' skill, 0 (lowest) to 2 (highest, the env's default)")
     parser.add_argument("--teams", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     parser.add_argument("--tracks", nargs="+", help="Default: every track")
     parser.add_argument("--seeds", type=int, default=2, help="Races per (track, group)")
     parser.add_argument("--laps", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=1500,
-                        help="1500 = max_episode_steps of the registered environments")
-    parser.add_argument("--output", type=Path, default=ROOT / "results" / "experts_benchmark.csv")
+    parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS,
+                        help="Default: max_episode_steps of the registered environments")
+    parser.add_argument("--output", type=Path,
+                        help="Default: results/experts_benchmark.csv (experts) or results/experts_vs_ai.csv (ai)")
     args = parser.parse_args()
+    vs_ai = args.opponents == "ai"
 
-    src = args.course_src.resolve()
-    if not (src / "agents").is_dir():
-        parser.error(f"course agents not found in {src}")
-    # Appended: the installed pystk2_gymnasium wins over the course repo's copy
-    sys.path.append(str(src))
-    # Team 2 loads its configuration from a path relative to src/main
-    os.chdir(src / "main")
+    # Resolve paths before use_course_agents() changes the working directory
+    default_name = "experts_vs_ai.csv" if vs_ai else "experts_benchmark.csv"
+    args.output = (args.output or ROOT / "results" / default_name).resolve()
+    try:
+        use_course_agents(args.course_src)
+    except FileNotFoundError as error:
+        parser.error(str(error))
 
     import gymnasium as gym
     from pystk2_gymnasium import AgentSpec
@@ -156,12 +172,17 @@ def main():
         render_mode=None,
         num_kart=NUM_KARTS,
         laps=args.laps,
-        agents=[AgentSpec(use_ai=False, name=f"P{i}") for i in range(NUM_KARTS)],
+        difficulty=args.difficulty,
+        # vs AI: one controlled kart, the other karts are SuperTuxKart's AI
+        agents=[AgentSpec(use_ai=False, name=f"P{i}") for i in range(1 if vs_ai else NUM_KARTS)],
         max_episode_steps=args.max_steps,
         disable_env_checker=True,
     )
     tracks = args.tracks or list(env.unwrapped.TRACKS)
-    groups = list(itertools.combinations(args.teams, NUM_KARTS))
+    if vs_ai:
+        groups = [(team,) for team in args.teams]
+    else:
+        groups = list(itertools.combinations(args.teams, NUM_KARTS))
     total = len(tracks) * len(groups) * args.seeds
     print(f"{len(tracks)} tracks x {len(groups)} groups x {args.seeds} seeds = {total} races")
 
@@ -179,8 +200,9 @@ def main():
                         # Shuffle the agent order, so that no team always gets the same slot
                         order = list(group)
                         np.random.default_rng((group_ix, seed)).shuffle(order)
-                        race = run_race(env, order, expert_classes, track,
-                                        seed * 1000 + group_ix, args.max_steps)
+                        # vs AI: the same race seed for every team (same start)
+                        race_seed = seed * 1000 + (0 if vs_ai else group_ix)
+                        race = run_race(env, order, expert_classes, track, race_seed, args.max_steps)
                         rows += race
                         writer.writerows(race)
                         file.flush()
@@ -190,7 +212,7 @@ def main():
     finally:
         env.close()
 
-    print_summary(rows)
+    print_summary(rows, pairwise=not vs_ai)
     print(f"\nSaved to {args.output}")
 
 
