@@ -1,0 +1,30 @@
+{
+  "expert_team": 4,
+  "course_src": "/Users/sitaraliang/Downloads/sorbonne/M2/RL/tme/pystk_project/src",
+  "seed": 0,
+  "iterations": 20,
+  "episodes": 10,
+  "beta_p": 0.0,
+  "epochs": 10,
+  "batch_size": 256,
+  "lr": 0.001,
+  "hidden": 256,
+  "max_steps": 1500,
+  "eval_tracks": null,
+  "eval_seeds": 1,
+  "stats_transitions": 100000,
+  "stats_file": "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/results/dagger/20261205-115440/observation_normalization.pt",
+  "output_dir": "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/results/dagger",
+  "env_name": "supertuxkart/flattened_multidiscrete-v0",
+  "num_karts": 4,
+  "action_keys": [
+    "acceleration",
+    "brake",
+    "drift",
+    "fire",
+    "nitro",
+    "rescue",
+    "steer"
+  ],
+  "torch": "2.12.1"
+}
