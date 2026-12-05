@@ -33,7 +33,7 @@ import numpy as np
 # Shared training code (src/stk_common), without having to set PYTHONPATH
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from stk_common import DEFAULT_COURSE_SRC, ROOT  # noqa: E402
-from stk_common.envs import MAX_EPISODE_STEPS, NUM_KARTS  # noqa: E402
+from stk_common.envs import MAX_EPISODE_STEPS, MAX_PATHS, NUM_KARTS, all_tracks, use_arena_tracks  # noqa: E402
 from stk_common.experts import load_expert_class, use_course_agents  # noqa: E402
 
 FIELDS = [
@@ -145,7 +145,7 @@ def main():
     parser.add_argument("--difficulty", type=int, default=2,
                         help="AI karts' skill, 0 (lowest) to 2 (highest, the env's default)")
     parser.add_argument("--teams", type=int, nargs="+", default=[1, 2, 3, 4, 5])
-    parser.add_argument("--tracks", nargs="+", help="Default: every track")
+    parser.add_argument("--tracks", nargs="+", help="Default: the 17 tracks of ML-Arena")
     parser.add_argument("--seeds", type=int, default=2, help="Races per (track, group)")
     parser.add_argument("--laps", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS,
@@ -171,6 +171,7 @@ def main():
         "supertuxkart/multi-full-v0",
         render_mode=None,
         num_kart=NUM_KARTS,
+        max_paths=MAX_PATHS,
         laps=args.laps,
         difficulty=args.difficulty,
         # vs AI: one controlled kart, the other karts are SuperTuxKart's AI
@@ -178,7 +179,8 @@ def main():
         max_episode_steps=args.max_steps,
         disable_env_checker=True,
     )
-    tracks = args.tracks or list(env.unwrapped.TRACKS)
+    use_arena_tracks(env)
+    tracks = args.tracks or all_tracks(env)
     if vs_ai:
         groups = [(team,) for team in args.teams]
     else:
