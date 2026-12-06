@@ -5,7 +5,6 @@ __pycache__
 results/dagger_eval/
 results/bc_ai/
 results/action_usage/
-scripts/evaluate_dagger.py
-archive/
+scripts/evaluate_dagger.pys
 results/
 video.mp4

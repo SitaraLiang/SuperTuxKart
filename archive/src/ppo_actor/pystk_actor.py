@@ -1,0 +1,36 @@
+from pathlib import Path
+from typing import Callable, List
+
+import gymnasium as gym
+
+# IMPORTANT: use relative imports within your module
+from .actors import RescueFallback, make_dagger_actor
+
+#: The base environment name: flattened observations, all actions discretised
+env_name = "supertuxkart/flattened_multidiscrete-v0"
+
+#: Player name (displayed on top of the kart and on ML-Arena)
+player_name = "flash-v1"
+
+#: Press rescue when stuck (actors.RescueFallback), on top of the policy.
+#: Validated on the DAgger baseline (scripts/evaluate_dagger.py: timeouts 4 -> 0).
+RESCUE_FALLBACK = True
+
+
+def get_wrappers() -> List[Callable[[gym.Env], gym.Wrapper]]:
+    """No extra wrapper: the policy encodes the flattened observation itself."""
+    return []
+
+
+def create_state():
+    """Per-race state of the rescue fallback (None: stateless agent)."""
+    return RescueFallback.new_state() if RESCUE_FALLBACK else None
+
+
+def get_actor(
+    module_dir: Path,
+    observation_space: gym.spaces.Space,
+    action_space: gym.spaces.Space,
+) -> Callable:
+    """Greedy multi-head policy: DAgger init, fine-tuned by PPO (see learn.py)."""
+    return make_dagger_actor(module_dir, observation_space, action_space, rescue=RESCUE_FALLBACK)
