@@ -2,3 +2,10 @@ __pycache__
 .venv/
 .mlarena_submission
 .env
+results/dagger_eval/
+results/bc_ai/
+results/action_usage/
+scripts/evaluate_dagger.py
+archive/
+results/
+video.mp4

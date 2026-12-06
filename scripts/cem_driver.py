@@ -29,6 +29,8 @@ Run from the repository root:
     uv run python scripts/cem_driver.py --mode race --generations 1 --population 4 --tracks-per-gen 2 --final-seeds 0   # smoke test
     uv run python scripts/cem_driver.py --mode race --tracks-per-gen 10                                     # arena format
     uv run python scripts/cem_driver.py --mode race --tracks-per-gen 10 --opponents                         # vs 3 AI karts
+    uv run python scripts/cem_driver.py --mode race --search traffic --init src/new_driver/best_params.json \
+        --tracks-per-gen 17 --opponents archive/src/new_driver_v1 archive/src/expert_team4   # traffic only, vs v1 (ref) + team4 + 1 AI
 
 Outputs in results/cem_driver/<timestamp>/: history.csv (per generation),
 candidates.csv (every set and its score), mean_genXX.json, best_params.json.
@@ -85,17 +87,56 @@ SEARCH = {
     "avoid_width": (0.0, 3.0),     # Bananas / bubblegum
     "pickup_dist": (0.0, 30.0),    # Nitro / boxes
     "kart_shift": (0.0, 4.0),      # Passing karts
+    "edge_margin": (0.0, 2.5),     # Distance kept from the road edge (bridges)
+    "shift_scale_max": (1.0, 6.0), # How hard to swerve for close objects
     "offroad_factor": (0.8, 2.5),  # Off the road above this x half width (speed cap, then rescue)
     "fire_cone_x": (0.5, 5.0),     # Fire cone: only matters with opponents (--mode race)
     "fire_cone_z": (5.0, 60.0),
 }
-KEYS = list(SEARCH)
+#: Searched by default (solo runs so far)
+DEFAULT_SEARCH = list(SEARCH)
+#: Bounds of traffic / item parameters, searched only on request (--search traffic):
+#: solo races (1 AI kart) barely exercise them
+SEARCH.update({
+    "avoid_dist": (5.0, 40.0),
+    "pickup_width": (0.5, 4.0),
+    "kart_dist": (3.0, 25.0),
+    "kart_width": (0.5, 3.0),
+    "drop_dist": (2.0, 25.0),
+    "swatter_dist": (2.0, 15.0),
+    "zipper_max_steer": (0.0, 1.0),
+})
+#: --search groups
+GROUPS = {
+    "default": DEFAULT_SEARCH,
+    "traffic": ["avoid_dist", "avoid_width", "pickup_dist", "pickup_width", "kart_dist", "kart_width",
+                "kart_shift", "shift_scale_max", "edge_margin", "max_offset", "fire_cone_x", "fire_cone_z",
+                "drop_dist", "swatter_dist", "zipper_max_steer"],
+    "all": list(SEARCH),
+}
+KEYS = list(DEFAULT_SEARCH)
 #: The 17 tracks of ML-Arena (all_tracks(make_env(...)), as in results/expert_eval)
 ARENA_TRACKS = ("abyss", "black_forest", "candela_city", "cocoa_temple", "cornfield_crossing", "fortmagma",
                 "gran_paradiso_island", "hacienda", "lighthouse", "olivermath", "ravenbridge_mansion",
                 "sandtrack", "scotland", "snowmountain", "snowtuxpeak", "volcano_island", "zengarden")
 LOW = np.array([SEARCH[k][0] for k in KEYS])
 HIGH = np.array([SEARCH[k][1] for k in KEYS])
+
+
+def select_search(names: list[str]):
+    """Set the searched parameters (KEYS, LOW, HIGH) from parameter names and/or GROUPS."""
+    global KEYS, LOW, HIGH
+    keys = []
+    for name in names:
+        for key in GROUPS.get(name, [name]):
+            if key not in SEARCH:
+                raise SystemExit(f"--search: unknown parameter or group {key!r} "
+                                 f"(groups: {', '.join(GROUPS)}; parameters: {', '.join(SEARCH)})")
+            if key not in keys:
+                keys.append(key)
+    KEYS = keys
+    LOW = np.array([SEARCH[k][0] for k in KEYS])
+    HIGH = np.array([SEARCH[k][1] for k in KEYS])
 
 
 #: Values of the parameters NOT searched (the defaults, or --init's)
@@ -271,15 +312,19 @@ def main():
     parser.add_argument("--final-seeds", type=int, default=2, help="Seeds per track of the final check (0: skip)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--search", nargs="+", default=["default"],
+                        help="Parameters to tune: names and/or groups (default, traffic, all); the others keep "
+                             "their --init / default values")
     parser.add_argument("--init", type=Path,
                         help="Start from these parameters (e.g. a previous best_params.json) instead of the defaults")
     parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS)
     parser.add_argument("--course-src", type=Path, default=DEFAULT_COURSE_SRC)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "cem_driver")
     args = parser.parse_args()
+    select_search(args.search)
     run_dir = (args.output_dir / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     run_dir.mkdir(parents=True)
-    write_json(run_dir / "config.json", {**vars(args), "search": SEARCH})
+    write_json(run_dir / "config.json", {**vars(args), "searched": {k: SEARCH[k] for k in KEYS}})
 
     rng = np.random.default_rng(args.seed)
     random.seed(args.seed)

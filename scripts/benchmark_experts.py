@@ -147,6 +147,9 @@ def main():
     parser.add_argument("--teams", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     parser.add_argument("--tracks", nargs="+", help="Default: the 17 tracks of ML-Arena")
     parser.add_argument("--seeds", type=int, default=2, help="Races per (track, group)")
+    parser.add_argument("--seed-offset", type=int,
+                        help="vs AI only: race seeds offset + 0..seeds-1 (300000: the test races "
+                             "of scripts/evaluate_dagger.py)")
     parser.add_argument("--laps", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS,
                         help="Default: max_episode_steps of the registered environments")
@@ -203,7 +206,10 @@ def main():
                         order = list(group)
                         np.random.default_rng((group_ix, seed)).shuffle(order)
                         # vs AI: the same race seed for every team (same start)
-                        race_seed = seed * 1000 + (0 if vs_ai else group_ix)
+                        if vs_ai and args.seed_offset is not None:
+                            race_seed = args.seed_offset + seed
+                        else:
+                            race_seed = seed * 1000 + (0 if vs_ai else group_ix)
                         race = run_race(env, order, expert_classes, track, race_seed, args.max_steps)
                         rows += race
                         writer.writerows(race)

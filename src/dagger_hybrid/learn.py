@@ -1,26 +1,26 @@
-"""DAgger baseline: imitate a course expert with a multi-head classifier.
+"""Hybrid DAgger: imitate a course expert with continuous acceleration / steer.
 
-Adapted from dAgger-RLPD-STK (``dagger.py: run_dagger``). Changes from the
-earlier lab:
+Same loop as the DAgger baseline (dagger_baseline/learn.py), on
+``supertuxkart/flattened-v0``: the expert's acceleration and steer are kept
+as exact values (regression, MSE) instead of being rounded to 5 / 7 choices;
+the 5 buttons stay classifications (cross-entropy). Motivation: team 4 ranks
+3.33 against the AI on the 51 test races, its discrete copy 3.57
+(results/team4_test_races.csv vs results/dagger_eval/), and steering is the
+least accurate head of the discrete copy.
 
-- 4 karts, a random track at each episode (instead of 1 kart on abyss);
-- all actions, discretised as in ``flattened_multidiscrete-v0`` (instead of
-  acceleration/steer only): the policy is a classifier with one head per
-  action, trained with the sum of the cross-entropies (instead of ridge
-  regression);
-- the expert is the best team of the benchmark (team 4 by default, see
-  results/experts_benchmark.csv).
+Loop: iteration 0, the expert drives and labels; afterwards the expert
+drives with probability beta = beta_p ** iteration, else the policy; the
+expert labels every visited state; the policy is trained on all the labels;
+it is evaluated on fixed races and the best one (mean rank first) is kept.
 
-Loop (as before): iteration 0, the expert drives and labels (behaviour
-cloning); afterwards, at each step the expert drives with probability
-beta = beta_p ** iteration, else the policy drives; the expert labels every
-visited state; the policy is trained on all the labels so far; it is evaluated
-on fixed (track, seed) races and the best one is kept.
+Defaults since the second run: --squash clip --loss huber (the first run,
+sigmoid + MSE, had a flat steering error: mae_steer about 0.15 from
+iteration 1 on); the labels are saved in dataset.npz.
 
 Run from the repository root (local only, this file is not uploaded):
 
-    PYTHONPATH=src uv run python -m dagger_actor.learn --iterations 1 --episodes 1 --eval-tracks abyss   # smoke test
-    PYTHONPATH=src uv run python -m dagger_actor.learn
+    PYTHONPATH=src uv run python -m dagger_hybrid.learn --iterations 1 --episodes 1 --eval-tracks abyss --stats-transitions 2000   # smoke test
+    PYTHONPATH=src uv run python -m dagger_hybrid.learn --stats-file results/dagger/20261205-124417/observation_normalization.pt
 """
 
 import argparse
@@ -33,49 +33,30 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from stk_common import DEFAULT_COURSE_SRC, ROOT
-from stk_common.buffers import LabelDataset
-from stk_common.envs import ACTION_KEYS, MAX_EPISODE_STEPS, NUM_KARTS, all_tracks, make_env
+from stk_common.buffers import HybridLabelDataset
+from stk_common.envs import (HYBRID_CONTINUOUS_KEYS, HYBRID_DISCRETE_KEYS, MAX_EPISODE_STEPS, NUM_KARTS,
+                             all_tracks, make_env)
 from stk_common.evaluation import eval_races, evaluate, summarize, write_json
 from stk_common.experts import Expert, load_expert_class, use_course_agents
-from stk_common.normalization import (
-    collect_observation_statistics,
-    load_statistics,
-    save_statistics,
-)
+from stk_common.imitation import train_hybrid
+from stk_common.normalization import collect_observation_statistics, load_statistics, save_statistics
 
 # Note the use of relative imports inside the actor
-from .actors import MultiHeadPolicy
+from .actors import HybridPolicy
 from .pystk_actor import env_name, player_name
 
 MODULE_DIR = Path(__file__).resolve().parent
+METRICS = [f"mae_{k}" for k in HYBRID_CONTINUOUS_KEYS] + [f"acc_{k}" for k in HYBRID_DISCRETE_KEYS]
 
 
-def train(policy, optimizer, dataset: LabelDataset, epochs: int, batch_size: int):
-    """Sum of the per-head cross-entropies; returns the last epoch's metrics."""
-    continuous, discrete, labels = dataset.tensors()
-    n = len(labels)
-    policy.train()
-    for _ in range(epochs):
-        permutation = torch.randperm(n)
-        total_loss = 0.0
-        correct = torch.zeros(labels.shape[1])
-        for start in range(0, n, batch_size):
-            ix = permutation[start : start + batch_size]
-            logits = policy(continuous[ix], discrete[ix])
-            loss = sum(F.cross_entropy(l, labels[ix, h]) for h, l in enumerate(logits))
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item() * len(ix)
-            for h, l in enumerate(logits):
-                correct[h] += (l.argmax(dim=1) == labels[ix, h]).sum().item()
-    policy.eval()
-    accuracy = {key: float(c / n) for key, c in zip(ACTION_KEYS, correct)}
-    return total_loss / n, accuracy
+def idle_action(env) -> dict:
+    return {
+        "continuous": np.zeros(env.action_space["continuous"].shape, dtype=np.float32),
+        "discrete": np.zeros(len(env.action_space["discrete"].nvec), dtype=np.int64),
+    }
 
 
 def collect(env, expert, policy, dataset, beta, episodes, seeds):
@@ -94,7 +75,7 @@ def collect(env, expert, policy, dataset, beta, episodes, seeds):
                 stats["expert_errors"] += 1
             # Iteration 0 (no policy yet): the expert drives
             if policy is None or (label is not None and random.random() < beta):
-                action = label if label is not None else np.zeros(len(ACTION_KEYS), np.int64)
+                action = label if label is not None else idle_action(env)
             else:
                 action = policy.act(obs)
             obs, _, terminated, truncated, _ = env.step(action)
@@ -103,11 +84,16 @@ def collect(env, expert, policy, dataset, beta, episodes, seeds):
     return stats
 
 
+def save_dataset(path: Path, dataset: HybridLabelDataset):
+    """All the labels so far (overwritten every iteration): e.g. how often team 4 steers at full lock."""
+    continuous, discrete, targets, buttons = dataset.tensors()
+    np.savez(path, continuous=continuous.numpy(), discrete=discrete.numpy(),
+             targets=targets.numpy(), buttons=buttons.numpy())
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--expert-team", type=int, default=4)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--expert-team", default="4", help="Course team (1-7), 4new (src/team4new) or best:FILE.json (a team per track, scripts/evaluate_expert.py)")
     parser.add_argument("--course-src", type=Path, default=DEFAULT_COURSE_SRC)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--iterations", type=int, default=20)
@@ -118,14 +104,20 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--mse-weight", type=float, default=10.0,
+                        help="Weight of the continuous regression loss against the button cross-entropies")
+    parser.add_argument("--squash", choices=["clip", "sigmoid"], default="clip",
+                        help="Continuous head: clip (linear, clipped when acting) or sigmoid (first run)")
+    parser.add_argument("--loss", choices=["huber", "mse"], default="huber", help="Continuous regression loss")
+    parser.add_argument("--huber-beta", type=float, default=0.1)
     parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS)
     parser.add_argument("--eval-tracks", nargs="+", help="Default: the 17 tracks of ML-Arena")
     parser.add_argument("--eval-seeds", type=int, default=1, help="Races per evaluation track")
     parser.add_argument("--stats-transitions", type=int, default=100_000,
-                        help="Expert steps of the separate normalisation pass (as in dAgger-RLPD-STK)")
+                        help="Expert steps of the separate normalisation pass")
     parser.add_argument("--stats-file", type=Path,
-                        help="Reuse saved statistics (observation_normalization.pt of an earlier run)")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "dagger")
+                        help="Reuse saved statistics (the observation is the same as the baseline's)")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "dagger_hybrid")
     return parser.parse_args()
 
 
@@ -147,38 +139,35 @@ def main():
     races = eval_races(args.eval_tracks or all_tracks(env), args.eval_seeds)
     collect_seeds = iter(range(args.seed * 1_000_000, (args.seed + 1) * 1_000_000))
 
-    # Separate expert pass, used only for the normalisation statistics
     if stats_file is not None:
         statistics = load_statistics(stats_file)
         print(f"Normalisation statistics loaded from {stats_file}")
     else:
-        print(f"Normalisation pass: the expert drives {args.stats_transitions} steps", flush=True)
         statistics = collect_observation_statistics(env, expert, args.stats_transitions, args.seed)
     save_statistics(run_dir / "observation_normalization.pt", statistics)
-    print(f"  {statistics['n_transitions']} transitions, {statistics['episodes']} races", flush=True)
 
     write_json(run_dir / "config.json", {
         **vars(args), "course_src": course_src, "stats_file": stats_file, "env_name": env_name,
-        "num_karts": NUM_KARTS, "action_keys": ACTION_KEYS, "torch": torch.__version__,
+        "num_karts": NUM_KARTS, "continuous_keys": HYBRID_CONTINUOUS_KEYS,
+        "discrete_keys": HYBRID_DISCRETE_KEYS, "torch": torch.__version__,
     })
     history_file = (run_dir / "history.csv").open("w", newline="")
     history = csv.DictWriter(history_file, fieldnames=[
         "iteration", "beta", "labels", "collect_steps", "collect_finished", "expert_errors",
-        "train_loss", *[f"acc_{k}" for k in ACTION_KEYS],
-        "eval_finish_rate", "eval_mean_rank", "eval_mean_steps_finished", "seconds",
+        "train_loss", *METRICS, "eval_finish_rate", "eval_mean_rank", "eval_mean_steps_finished", "seconds",
     ])
     history.writeheader()
     eval_file = (run_dir / "evaluations.csv").open("w", newline="")
     evaluations = csv.DictWriter(eval_file, fieldnames=[
-        "iteration", "track", "seed", "finished", "rank", "steps", "distance", "return",
+        "iteration", "track", "seed", "slot", "finished", "rank", "steps", "distance", "return",
     ])
     evaluations.writeheader()
 
-    dataset = LabelDataset()
+    dataset = HybridLabelDataset()
     policy = optimizer = None
     best_score = None
     try:
-        progress = tqdm(range(args.iterations), desc="DAgger", unit="iter")
+        progress = tqdm(range(args.iterations), desc="Hybrid DAgger", unit="iter")
         for iteration in progress:
             start = time.time()
             beta = args.beta_p**iteration  # 1 at iteration 0
@@ -186,18 +175,22 @@ def main():
             stats = collect(env, expert, policy, dataset, beta, args.episodes, collect_seeds)
 
             if policy is None:
-                # Built after the expert-only iteration (the expert drives it)
-                policy = MultiHeadPolicy(
+                policy = HybridPolicy(
                     env.observation_space["continuous"].shape[0],
                     env.observation_space["discrete"].nvec,
-                    env.action_space.nvec,
+                    env.action_space["continuous"].low,
+                    env.action_space["continuous"].high,
+                    env.action_space["discrete"].nvec,
                     hidden=args.hidden,
+                    squash=args.squash,
                 )
                 policy.encoder.set_statistics(statistics["mean"], statistics["std"])
                 optimizer = torch.optim.Adam(policy.parameters(), lr=args.lr)
 
             progress.set_postfix_str("training")
-            loss, accuracy = train(policy, optimizer, dataset, args.epochs, args.batch_size)
+            loss, metrics = train_hybrid(policy, optimizer, dataset, args.epochs, args.batch_size,
+                                         args.mse_weight, args.loss, args.huber_beta)
+            save_dataset(run_dir / "dataset.npz", dataset)
             progress.set_postfix_str(f"evaluating {len(races)} races")
             results = evaluate(env, policy.act, races)
             for r in results:
@@ -209,7 +202,7 @@ def main():
                 "iteration": iteration, "beta": beta, "labels": len(dataset),
                 "collect_steps": stats["steps"], "collect_finished": stats["finished"],
                 "expert_errors": stats["expert_errors"], "train_loss": round(loss, 4),
-                **{f"acc_{k}": round(a, 4) for k, a in accuracy.items()},
+                **{k: round(v, 4) for k, v in metrics.items()},
                 "eval_finish_rate": round(summary["finish_rate"], 3),
                 "eval_mean_rank": round(summary["mean_rank"], 3),
                 "eval_mean_steps_finished": summary["mean_steps_finished"] or "",
@@ -218,13 +211,12 @@ def main():
             history.writerow(row)
             history_file.flush()
             tqdm.write(str(row))
-            progress.set_postfix(
-                labels=len(dataset), loss=f"{loss:.3f}", acc_steer=f"{accuracy['steer']:.2f}",
-                finish=f"{summary['finish_rate']:.2f}", rank=f"{summary['mean_rank']:.2f}",
-            )
+            progress.set_postfix(labels=len(dataset), loss=f"{loss:.3f}",
+                                 mae_steer=f"{metrics['mae_steer']:.3f}",
+                                 finish=f"{summary['finish_rate']:.2f}", rank=f"{summary['mean_rank']:.2f}")
 
-            # Best policy: most races finished, then best mean rank
-            score = (summary["finish_rate"], -summary["mean_rank"])
+            # Best policy: best mean rank first (arena points = 4 - placement), then finish rate
+            score = (-summary["mean_rank"], summary["finish_rate"])
             if best_score is None or score > best_score:
                 best_score = score
                 policy.save(run_dir / "pystk_actor.pth")
@@ -233,10 +225,10 @@ def main():
         history_file.close()
         eval_file.close()
         env.close()
-
-    # The submission loads pystk_actor.pth next to pystk_actor.py
-    shutil.copy(run_dir / "pystk_actor.pth", MODULE_DIR / "pystk_actor.pth")
-    print(f"Run saved to {run_dir}; best policy copied to {MODULE_DIR / 'pystk_actor.pth'}")
+        # Also after Ctrl-C: the best policy so far goes next to pystk_actor.py
+        if (run_dir / "pystk_actor.pth").exists():
+            shutil.copy(run_dir / "pystk_actor.pth", MODULE_DIR / "pystk_actor.pth")
+            print(f"Run saved to {run_dir}; best policy copied to {MODULE_DIR / 'pystk_actor.pth'}")
 
 
 if __name__ == "__main__":

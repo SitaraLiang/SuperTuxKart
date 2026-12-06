@@ -40,6 +40,27 @@ class LabelDataset:
         )
 
 
+class HybridLabelDataset:
+    """(observation, hybrid label) pairs: continuous targets (float) and buttons (int)."""
+
+    def __init__(self):
+        self.continuous, self.discrete, self.targets, self.buttons = [], [], [], []
+
+    def add(self, obs, label: dict):
+        continuous, discrete = split_obs(obs)
+        self.continuous.append(continuous)
+        self.discrete.append(discrete)
+        self.targets.append(np.asarray(label["continuous"], dtype=np.float32))
+        self.buttons.append(np.asarray(label["discrete"], dtype=np.int64))
+
+    def __len__(self):
+        return len(self.targets)
+
+    def tensors(self):
+        return tuple(torch.as_tensor(np.stack(x)) for x in
+                     (self.continuous, self.discrete, self.targets, self.buttons))
+
+
 class ReplayBuffer:
     """Fixed-size FIFO store of transitions, for off-policy RL (RLPD, SAC).
 

@@ -1,0 +1,282 @@
+"""Residual RLPD: learn a correction of new driver v1's acceleration / steer.
+
+Residual policy learning (Silver et al. 2018; Johannink et al. 2019): the
+executed action is the driver's plus scale * r, r in [-1, 1]^2 from a SAC
+actor whose mean starts at 0, so step 0 IS the driver (rank about 2.4) and RL
+only has to find improvements. Buttons are the driver's.
+
+Learning: RLPD as rlpd_hybrid/learn.py (same critic ensemble with LayerNorm,
+min over --num-min-qs random target critics, symmetric 50/50 sampling,
+--utd critic updates then one actor + temperature update per env step), on
+the 2-dimensional correction. Offline data: rlpd_residual.collect (v1 alone,
+correction 0). The networks read the flattened observation + the driver's
+action (6 values).
+
+Defaults are those that kept the current rlpd_hybrid run stable (not the
+paper's 1.0 temperature / 5000 random steps, which destroyed the warm start):
+--utd 2, no entropy in the target, temperature 0.01, actor updates only after
+--actor-delay env steps (critic warm-up), no random-action phase. The target
+entropy is the paper's -|A|/2 = -1 (a tanh-Gaussian std of about 0.15).
+
+    PYTHONPATH=src uv run python -m rlpd_residual.learn --offline results/rlpd_residual/offline/<run>/offline.npz \\
+        --steps 300 --actor-delay 100 --eval-every 300 --eval-tracks abyss     # smoke test
+    PYTHONPATH=src uv run python -m rlpd_residual.learn --offline results/rlpd_residual/offline/<run>/offline.npz
+"""
+
+import argparse
+import copy
+import csv
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+from tqdm.auto import tqdm
+
+from stk_common import ROOT
+from stk_common.envs import MAX_EPISODE_STEPS, NUM_KARTS, all_tracks, make_env
+from stk_common.evaluation import eval_races, evaluate, summarize, write_json
+from rlpd_hybrid.learn import Buffer, CriticEnsemble, mixed_batch
+
+from .actors import MIN_STD, ResidualActor, combine, make_flattener, network_input
+from .pystk_actor import create_state, env_name, player_name
+
+MODULE_DIR = Path(__file__).resolve().parent
+#: Race seeds of the online rollouts, apart from the other uses
+ROLLOUT_SEED_OFFSET = 3_000_000
+
+
+def critic_update(actor, critic, target, log_alpha, critic_opt, batch, args):
+    c, d, a, r, c2, d2, terminated = batch
+    with torch.no_grad():
+        mean2, std2 = actor.dist(c2, d2)
+        a2, log_prob2 = actor.squash(mean2, std2)
+        idx = torch.randperm(critic.n)[: args.num_min_qs]
+        q2 = target.q(target.encoder(c2, d2), a2, idx).min(dim=0).values
+        if args.backup_entropy:
+            q2 = q2 - log_alpha.exp() * log_prob2
+        y = r.squeeze(1) + args.discount * (1 - terminated.squeeze(1)) * q2
+    q = critic.q(critic.encoder(c, d), a)
+    loss = ((q - y.unsqueeze(0)) ** 2).mean(dim=1).sum()
+    critic_opt.zero_grad()
+    loss.backward()
+    critic_opt.step()
+    with torch.no_grad():
+        for p, tp in zip(critic.parameters(), target.parameters()):
+            tp.mul_(1 - args.tau).add_(args.tau * p)
+    return loss.item(), q.mean().item()
+
+
+def actor_update(actor, critic, log_alpha, actor_opt, alpha_opt, c, d, args):
+    mean, std = actor.dist(c, d)
+    a, log_prob = actor.squash(mean, std)
+    q = critic.q(critic.encoder(c, d), a).mean(dim=0)  # Mean over the ensemble (RLPD)
+    loss = (log_alpha.exp().detach() * log_prob - q).mean()
+    actor_opt.zero_grad()
+    loss.backward()
+    actor_opt.step()
+    entropy = -log_prob.detach()
+    alpha_loss = log_alpha.exp() * (entropy - args.target_entropy).mean()
+    alpha_opt.zero_grad()
+    alpha_loss.backward()
+    alpha_opt.step()
+    return loss.item(), entropy.mean().item(), a.detach().abs().mean().item()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--offline", type=Path, required=True, help="offline.npz from rlpd_residual.collect")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--steps", type=int, default=300_000)
+    parser.add_argument("--scale", type=float, nargs=2, default=[0.3, 0.3],
+                        help="Largest correction of acceleration and of steer (env units)")
+    parser.add_argument("--init-std", type=float, default=0.3, help="Initial pre-tanh std of the correction")
+    parser.add_argument("--utd", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--num-qs", type=int, default=10)
+    parser.add_argument("--num-min-qs", type=int, default=2)
+    parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--discount", type=float, default=0.99)
+    parser.add_argument("--tau", type=float, default=0.005)
+    parser.add_argument("--init-temperature", type=float, default=0.01)
+    parser.add_argument("--target-entropy", type=float, default=-1.0, help="-|A|/2 (paper)")
+    parser.add_argument("--backup-entropy", action="store_true", help="Entropy in the critic target (paper default)")
+    parser.add_argument("--actor-delay", type=int, default=10_000, help="Env steps with critics only (warm-up)")
+    parser.add_argument("--min-std", type=float, default=1e-4)
+    parser.add_argument("--overtake-bonus", type=float, default=1.0)
+    parser.add_argument("--buffer", type=int, default=1_000_000)
+    parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS)
+    parser.add_argument("--log-every", type=int, default=1000)
+    parser.add_argument("--eval-every", type=int, default=25_000)
+    parser.add_argument("--eval-tracks", nargs="+", help="Default: the 17 tracks of ML-Arena")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "rlpd_residual")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    run_dir = (args.output_dir / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
+    (run_dir / "checkpoints").mkdir(parents=True)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    offline = Buffer.from_offline(args.offline.resolve(), args.overtake_bonus)
+    env = make_env(env_name, player_name, args.max_steps)
+    flatten = make_flattener(env.observation_space, env.action_space)
+    obs, _ = env.reset(seed=ROLLOUT_SEED_OFFSET + args.seed * 1_000_000)
+    c, d = network_input(flatten(obs), create_state().choose_action(obs))
+    if offline.c.shape[1] != len(c) or offline.d.shape[1] != len(d):
+        raise ValueError(f"offline data {offline.c.shape[1]}/{offline.d.shape[1]} != network input {len(c)}/{len(d)}")
+    nvec = [int(n) for n in _discrete_nvec(env)]
+
+    mean = torch.as_tensor(offline.c[: offline.size].mean(axis=0))
+    std = torch.as_tensor(offline.c[: offline.size].std(axis=0)).clamp_min(MIN_STD)
+    actor = ResidualActor(len(c), nvec, args.scale, args.hidden, args.init_std, args.min_std)
+    critic = CriticEnsemble(len(c), nvec, 2, args.num_qs, args.hidden)
+    actor.encoder.set_statistics(mean, std)
+    critic.encoder.set_statistics(mean, std)
+    target = copy.deepcopy(critic)
+    log_alpha = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, requires_grad=True)
+    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr)
+    critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
+    alpha_opt = torch.optim.Adam([log_alpha], lr=args.lr)
+    online = Buffer(args.buffer, len(c), len(d), 2)
+
+    races = eval_races(args.eval_tracks or all_tracks(env), 1, balanced=True)
+    write_json(run_dir / "config.json", {**vars(args), "env_name": env_name, "num_karts": NUM_KARTS,
+                                         "offline_transitions": offline.size, "eval_races": len(races),
+                                         "actor_config": actor.config, "torch": torch.__version__})
+    history_file = (run_dir / "history.csv").open("w", newline="")
+    history = csv.DictWriter(history_file, fieldnames=[
+        "env_steps", "races", "train_finish_rate", "train_mean_rank", "critic_loss", "q_mean", "actor_loss",
+        "entropy", "mean_abs_correction", "alpha", "eval_finish_rate", "eval_mean_rank", "eval_mean_steps_finished",
+        "seconds",
+    ])
+    history.writeheader()
+    eval_file = (run_dir / "evaluations.csv").open("w", newline="")
+    evaluations = csv.DictWriter(eval_file, fieldnames=[
+        "env_steps", "track", "seed", "slot", "finished", "rank", "steps", "distance", "return"])
+    evaluations.writeheader()
+    best_score = None
+
+    def evaluate_and_keep(env_steps: int) -> dict:
+        nonlocal best_score
+        actor.eval()
+        drivers = []
+
+        def act(o):
+            raw = drivers[-1].choose_action(o)
+            cc, dd = network_input(flatten(o), raw)
+            return combine(raw, actor.residual(cc, dd), args.scale)
+
+        results = evaluate(env, act, races, on_reset=lambda: drivers.append(create_state()))
+        for r in results:
+            evaluations.writerow({"env_steps": env_steps, **r})
+        eval_file.flush()
+        summary = summarize(results)
+        actor.save(run_dir / "checkpoints" / f"steps_{env_steps:08d}.pth")
+        score = (-summary["mean_rank"], summary["finish_rate"])
+        if best_score is None or score > best_score:
+            best_score = score
+            actor.save(run_dir / "pystk_actor.pth")
+            tqdm.write(f"  {env_steps} steps: new best {summary}")
+        actor.train()
+        return summary
+
+    def eval_row(summary):
+        return {"eval_finish_rate": round(summary["finish_rate"], 3), "eval_mean_rank": round(summary["mean_rank"], 3),
+                "eval_mean_steps_finished": summary["mean_steps_finished"] or ""}
+
+    def new_race(n):
+        o, _ = env.reset(seed=ROLLOUT_SEED_OFFSET + args.seed * 1_000_000 + n)
+        drv = create_state()
+        rw = drv.choose_action(o)
+        return drv, rw, *network_input(flatten(o), rw)
+
+    try:
+        reference = evaluate_and_keep(0)
+        tqdm.write(f"Step 0 (= new driver v1, correction 0): {reference}")
+        history.writerow({"env_steps": 0, **eval_row(reference)})
+        history_file.flush()
+
+        n_races, position = 0, None
+        driver, raw, c, d = new_race(0)
+        window = {"finished": [], "ranks": [], "critic": [], "actor": []}
+        start = time.time()
+        progress = tqdm(range(1, args.steps + 1), desc="Residual RLPD", unit="step", mininterval=5)
+        for step in progress:
+            residual = actor.residual(c, d, deterministic=False)
+            action = combine(raw, residual, args.scale)
+            obs, reward, terminated, truncated, info = env.step(action)
+            new_position = int(info.get("position", NUM_KARTS))
+            gained = 0 if position is None else position - new_position
+            position = new_position
+            next_raw = driver.choose_action(obs)  # Once per observation (the driver keeps counters)
+            c2, d2 = network_input(flatten(obs), next_raw)
+            if not action["rescue"]:
+                online.add(c, d, residual, float(reward) + args.overtake_bonus * gained, c2, d2, float(terminated))
+            raw, c, d = next_raw, c2, d2
+            if terminated or truncated:
+                window["finished"].append(bool(terminated))
+                window["ranks"].append(position)
+                n_races += 1
+                position = None
+                driver, raw, c, d = new_race(n_races)
+
+            if online.size >= args.batch_size // 2:
+                for _ in range(args.utd):
+                    batch = mixed_batch(online, offline, args.batch_size)
+                    window["critic"].append(critic_update(actor, critic, target, log_alpha, critic_opt, batch, args))
+                if step > args.actor_delay:
+                    window["actor"].append(actor_update(actor, critic, log_alpha, actor_opt, alpha_opt,
+                                                        batch[0], batch[1], args))
+
+            if step % args.log_every == 0 or step % args.eval_every == 0 or step == args.steps:
+                mean_of = lambda rows, i: round(float(np.mean([r[i] for r in rows])), 4) if rows else ""  # noqa: E731
+                row = {
+                    "env_steps": step, "races": len(window["ranks"]),
+                    "train_finish_rate": round(float(np.mean(window["finished"])), 3) if window["ranks"] else "",
+                    "train_mean_rank": round(float(np.mean(window["ranks"])), 3) if window["ranks"] else "",
+                    "critic_loss": mean_of(window["critic"], 0), "q_mean": mean_of(window["critic"], 1),
+                    "actor_loss": mean_of(window["actor"], 0), "entropy": mean_of(window["actor"], 1),
+                    "mean_abs_correction": mean_of(window["actor"], 2), "alpha": round(log_alpha.exp().item(), 5),
+                }
+                if step % args.eval_every == 0 or step == args.steps:
+                    progress.set_postfix_str(f"evaluating {len(races)} races")
+                    row.update(eval_row(evaluate_and_keep(step)))
+                    n_races += 1  # The evaluation used the env: new rollout race
+                    position = None
+                    driver, raw, c, d = new_race(n_races)
+                row["seconds"] = round(time.time() - start, 1)
+                history.writerow(row)
+                history_file.flush()
+                progress.set_postfix(rank=row["train_mean_rank"], q=row["q_mean"],
+                                     best_eval=-best_score[0] if best_score else "")
+                window = {"finished": [], "ranks": [], "critic": [], "actor": []}
+    finally:
+        history_file.close()
+        eval_file.close()
+        env.close()
+        if (run_dir / "pystk_actor.pth").exists():  # Also after Ctrl-C
+            shutil.copy(run_dir / "pystk_actor.pth", MODULE_DIR / "pystk_actor.pth")
+            print(f"Run saved to {run_dir}; best actor copied to {MODULE_DIR / 'pystk_actor.pth'}")
+
+
+def _discrete_nvec(env):
+    """nvec of the flattened observation's discrete part (the flattener's space)."""
+    from pystk2_gymnasium.stk_wrappers import ConstantSizedObservations, PolarObservations
+    from pystk2_gymnasium.wrappers import FlattenerWrapper
+    import gymnasium as gym
+
+    class _Spaces(gym.Env):
+        def __init__(self):
+            self.observation_space, self.action_space = env.observation_space, env.action_space
+
+    return FlattenerWrapper(PolarObservations(ConstantSizedObservations(_Spaces()))).observation_space["discrete"].nvec
+
+
+if __name__ == "__main__":
+    main()

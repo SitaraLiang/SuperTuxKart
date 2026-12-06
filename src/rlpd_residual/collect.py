@@ -1,0 +1,114 @@
+"""Offline dataset for residual RLPD: new driver v1 alone (correction 0) on all 17 tracks.
+
+The residual agent's base driver must be the same on every track (the arena
+actor does not know the track), hence v1 everywhere (rlpd_hybrid's dataset
+mixes v1 and v2). The networks read the flattened observation plus the
+driver's action, so both are stored for each state and next state.
+
+Stored: c = flattened continuous observation + driver features (6), d,
+a = correction (0, 0), env reward, positions gained, c2 / d2 (next state, with
+the driver's action there), terminated. Rescue steps are not stored.
+
+    PYTHONPATH=src uv run python -m rlpd_residual.collect --transitions 2000 --workers 1   # smoke test
+    PYTHONPATH=src uv run python -m rlpd_residual.collect                                 # 200k transitions
+"""
+
+import argparse
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+from tqdm.auto import tqdm
+
+from stk_common import ROOT
+from stk_common.envs import MAX_EPISODE_STEPS, NUM_KARTS, all_tracks, make_env, set_track
+from stk_common.evaluation import write_json
+
+from .actors import combine, make_flattener, network_input
+from .pystk_actor import create_state, env_name
+
+#: Race seeds, apart from the other uses (100_000+ ... 1_000_000+)
+COLLECT_SEED_OFFSET = 2_000_000
+
+
+def collect_worker(worker: int, n_workers: int, n_transitions: int, max_steps: int):
+    env = make_env(env_name, "rlpd-residual-collect", max_steps)
+    flatten = make_flattener(env.observation_space, env.action_space)
+    tracks = sorted(all_tracks(env))
+    rows = {k: [] for k in ("c", "d", "a", "reward", "gained", "c2", "d2", "terminated", "track")}
+    races = []
+    k = worker
+    zero = np.zeros(2, np.float32)
+    try:
+        with tqdm(total=n_transitions, desc=f"worker {worker}", position=worker, unit="step") as progress:
+            while len(rows["a"]) < n_transitions:
+                track = tracks[k % len(tracks)]
+                set_track(env, track)
+                obs, _ = env.reset(seed=COLLECT_SEED_OFFSET + k)
+                driver = create_state()
+                raw = driver.choose_action(obs)
+                c, d = network_input(flatten(obs), raw)
+                terminated = truncated = False
+                position, steps, rescues = None, 0, 0
+                while not (terminated or truncated):
+                    action = combine(raw, zero, (0.0, 0.0))
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    steps += 1
+                    new_position = int(info.get("position", NUM_KARTS))
+                    gained = 0 if position is None else position - new_position
+                    position = new_position
+                    next_raw = driver.choose_action(obs)  # Once per observation (the driver keeps counters)
+                    c2, d2 = network_input(flatten(obs), next_raw)
+                    if action["rescue"]:
+                        rescues += 1
+                    elif len(rows["a"]) < n_transitions:
+                        for key, value in (("c", c), ("d", d.astype(np.int16)), ("a", zero), ("reward", float(reward)),
+                                           ("gained", gained), ("c2", c2), ("d2", d2.astype(np.int16)),
+                                           ("terminated", float(terminated)), ("track", track)):
+                            rows[key].append(value)
+                        progress.update()
+                    raw, c, d = next_raw, c2, d2
+                races.append({"track": track, "seed": COLLECT_SEED_OFFSET + k, "finished": bool(terminated),
+                              "rank": position, "steps": steps, "rescues": rescues})
+                k += n_workers
+    finally:
+        env.close()
+    return {key: np.stack(v) if key in ("c", "d", "a", "c2", "d2") else np.asarray(v)
+            for key, v in rows.items()}, races
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--transitions", type=int, default=200_000)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--max-steps", type=int, default=MAX_EPISODE_STEPS)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "rlpd_residual" / "offline")
+    args = parser.parse_args()
+    run_dir = (args.output_dir / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
+    run_dir.mkdir(parents=True)
+
+    per_worker = -(-args.transitions // args.workers)
+    jobs = [(w, args.workers, per_worker, args.max_steps) for w in range(args.workers)]
+    if args.workers == 1:
+        results = [collect_worker(*jobs[0])]
+    else:
+        # Not multiprocessing.Pool: its workers are daemonic, and pystk starts its own child process
+        with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as pool:
+            results = list(pool.map(collect_worker, *zip(*jobs)))
+
+    data = {key: np.concatenate([r[0][key] for r in results]) for key in results[0][0]}
+    races = [race for r in results for race in r[1]]
+    np.savez_compressed(run_dir / "offline.npz", **data)
+    write_json(run_dir / "meta.json", {**vars(args), "transitions": int(len(data["a"])), "races": len(races),
+                                       "finish_rate": float(np.mean([r["finished"] for r in races])),
+                                       "mean_rank": float(np.mean([r["rank"] for r in races])),
+                                       "race_list": races})
+    print(f"{len(data['a'])} transitions from {len(races)} races "
+          f"(finish {np.mean([r['finished'] for r in races]):.2f}, rank {np.mean([r['rank'] for r in races]):.2f}) "
+          f"saved to {run_dir / 'offline.npz'}")
+
+
+if __name__ == "__main__":
+    main()
