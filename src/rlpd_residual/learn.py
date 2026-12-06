@@ -110,6 +110,12 @@ def actor_update(actor, critic, log_alpha, log_alpha_b, actor_opt, alpha_opt, c,
     q = q_all_combos(critic, critic.encoder(c, d), a, table).mean(dim=0)  # Mean over the ensemble (RLPD)
     alpha, alpha_b = log_alpha.exp().detach(), log_alpha_b.exp().detach()
     loss = (alpha * log_prob + (p * (alpha_b * log_p - q)).sum(dim=1)).mean()
+    if args.correction_penalty:
+        # Cost of leaving the driver (as TD3+BC's BC term): squared mean correction + expected extra presses,
+        # scaled by the mean |Q| so that the coefficient does not depend on the reward scale
+        moved = torch.tanh(mean).pow(2).sum(dim=1) + torch.sigmoid(logits).sum(dim=1)
+        q_scale = (p * q).sum(dim=1).abs().mean().detach().clamp_min(1e-6)
+        loss = loss + args.correction_penalty * q_scale * moved.mean()
     actor_opt.zero_grad()
     loss.backward()
     actor_opt.step()
@@ -142,13 +148,19 @@ def parse_args():
     parser.add_argument("--num-qs", type=int, default=10)
     parser.add_argument("--num-min-qs", type=int, default=2)
     parser.add_argument("--hidden", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=3e-4, help="Critic and temperature learning rate")
+    parser.add_argument("--actor-lr", type=float, default=None, help="Actor learning rate (default: --lr)")
+    parser.add_argument("--correction-penalty", type=float, default=0.0,
+                        help="Actor loss + this x mean|Q| x (squared mean correction + expected extra presses): "
+                             "leaving the driver must pay (0: off; TD3+BC's 2.5 corresponds to 0.4)")
     parser.add_argument("--discount", type=float, default=0.99)
     parser.add_argument("--tau", type=float, default=0.005)
     parser.add_argument("--init-temperature", type=float, default=0.01)
     parser.add_argument("--target-entropy", type=float, default=-1.0, help="-|A|/2 (paper)")
     parser.add_argument("--backup-entropy", action="store_true", help="Entropy in the critic target (paper default)")
     parser.add_argument("--actor-delay", type=int, default=10_000, help="Env steps with critics only (warm-up)")
+    parser.add_argument("--init-pretrained", type=Path,
+                        help="pretrained.pt from rlpd_residual.pretrain (Cal-QL): start from its actor and critics")
     parser.add_argument("--min-std", type=float, default=1e-4)
     parser.add_argument("--overtake-bonus", type=float, default=1.0)
     parser.add_argument("--buffer", type=int, default=1_000_000)
@@ -156,6 +168,9 @@ def parse_args():
     parser.add_argument("--log-every", type=int, default=1000)
     parser.add_argument("--eval-every", type=int, default=25_000)
     parser.add_argument("--eval-tracks", nargs="+", help="Default: the 17 tracks of ML-Arena")
+    parser.add_argument("--eval-slots", choices=["rotate", "all"], default="rotate",
+                        help="rotate: 1 race per track (17), start slots rotating across tracks (noise about "
+                             "+-0.25 on the mean rank); all: the 4 start slots per track (68, about +-0.12)")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "rlpd_residual")
     return parser.parse_args()
 
@@ -194,12 +209,30 @@ def main():
     log_alpha = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, device=device, requires_grad=True)
     log_alpha_b = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, device=device,
                                requires_grad=True)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr)
+    if args.init_pretrained:  # Cal-QL pretraining (rlpd_residual.pretrain): actor, critics, targets, temperatures
+        checkpoint = torch.load(args.init_pretrained, map_location=device, weights_only=True)
+        for key in ("scale", "buttons", "continuous_dim", "hidden"):
+            if checkpoint["actor_config"][key] != actor.config[key]:
+                raise ValueError(f"--init-pretrained {key} {checkpoint['actor_config'][key]} != this run's "
+                                 f"{actor.config[key]} (use the same --scale / --buttons / --hidden)")
+        if checkpoint["num_qs"] != args.num_qs:
+            raise ValueError(f"--init-pretrained has {checkpoint['num_qs']} critics, this run --num-qs {args.num_qs}")
+        actor.load_state_dict(checkpoint["actor"])
+        critic.load_state_dict(checkpoint["critic"])
+        target.load_state_dict(checkpoint["target"])
+        with torch.no_grad():
+            log_alpha.copy_(checkpoint["log_alpha"])
+            log_alpha_b.copy_(checkpoint["log_alpha_b"])
+        tqdm.write(f"Loaded the Cal-QL pretrained agent {args.init_pretrained}")
+    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.actor_lr or args.lr)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
     alpha_opt = torch.optim.Adam([log_alpha, log_alpha_b], lr=args.lr)
     online = Buffer(args.buffer, len(c), len(d), 2 + n_buttons)
 
     races = eval_races(args.eval_tracks or all_tracks(env), 1, balanced=True)
+    if args.eval_slots == "rotate":  # 1 race per track, start slot 0, 1, 2, 3, 0, ... across tracks
+        tracks = list(dict.fromkeys(r[0] for r in races))
+        races = [r for r in races if r[2] == tracks.index(r[0]) % NUM_KARTS]
     write_json(run_dir / "config.json", {**vars(args), "env_name": env_name, "num_karts": NUM_KARTS,
                                          "offline_transitions": offline.size, "eval_races": len(races),
                                          "actor_config": actor.config, "torch": torch.__version__})
