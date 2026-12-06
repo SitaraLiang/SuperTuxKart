@@ -41,12 +41,20 @@ def load_expert_class(team):
     """``AgentX`` of ``agents/teamX/agentX.py`` (call use_course_agents first).
 
     ``"4new"``: team 4 with speed control before turns (archive/src/team4new).
-    ``"new"``: the new driver (src/new_driver); ``"new:FILE.json"`` with tuned
+    ``"newv1"``: the frozen new driver v1 (archive/src/new_driver_v1, code + params).
+    ``"new"``: the new driver (src/new_driver, now v2); ``"new:FILE.json"`` with tuned
     parameters (scripts/cem_driver.py, best_params.json).
     ``"best:FILE.json"``: a different team per track, ``{"default": "4",
     "tracks": {"abyss": "3", ...}}`` (written by scripts/evaluate_expert.py);
     returns ``{track: class, None: default class}``, which Expert accepts.
     """
+    if str(team) == "newv1":  # Frozen new driver v1: its own code and parameters (archive/src/new_driver_v1)
+        import functools
+        v1_dir = Path(__file__).resolve().parents[2] / "archive" / "src" / "new_driver_v1"
+        if str(v1_dir.parent) not in sys.path:
+            sys.path.insert(0, str(v1_dir.parent))
+        from new_driver_v1.driver import NewDriver as NewDriverV1, load_params as load_v1
+        return functools.partial(NewDriverV1, params=load_v1(v1_dir / "best_params.json"))
     if str(team) == "new" or str(team).startswith("new:"):
         import functools
         from new_driver.driver import NewDriver, load_params

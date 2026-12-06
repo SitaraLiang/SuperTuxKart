@@ -93,7 +93,7 @@ def save_dataset(path: Path, dataset: HybridLabelDataset):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--expert-team", default="4", help="Course team (1-7), 4new (src/team4new) or best:FILE.json (a team per track, scripts/evaluate_expert.py)")
+    parser.add_argument("--expert-team", default="4", help="Course team (1-7), newv1, new[:FILE.json], 4new (src/team4new) or best:FILE.json (a team per track, scripts/evaluate_expert.py)")
     parser.add_argument("--course-src", type=Path, default=DEFAULT_COURSE_SRC)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--iterations", type=int, default=20)
