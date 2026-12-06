@@ -6,6 +6,7 @@ flattened MultiDiscrete action (all actions).
 """
 
 import importlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -14,7 +15,11 @@ import gymnasium as gym
 import numpy as np
 from pystk2_gymnasium.envs import kart_action_space
 
-from stk_common.envs import ACTION_KEYS
+from stk_common.envs import ACTION_KEYS, HYBRID_CONTINUOUS_KEYS, HYBRID_DISCRETE_KEYS
+
+
+#: Working directory at import, before use_course_agents() (relative "best:" paths resolve against it)
+LAUNCH_DIR = Path.cwd()
 
 
 def use_course_agents(course_src: Path):
@@ -32,8 +37,33 @@ def use_course_agents(course_src: Path):
     os.chdir(course_src / "main")
 
 
-def load_expert_class(team: int):
-    """``AgentX`` of ``agents/teamX/agentX.py`` (call use_course_agents first)."""
+def load_expert_class(team):
+    """``AgentX`` of ``agents/teamX/agentX.py`` (call use_course_agents first).
+
+    ``"4new"``: team 4 with speed control before turns (archive/src/team4new).
+    ``"new"``: the new driver (src/new_driver); ``"new:FILE.json"`` with tuned
+    parameters (scripts/cem_driver.py, best_params.json).
+    ``"best:FILE.json"``: a different team per track, ``{"default": "4",
+    "tracks": {"abyss": "3", ...}}`` (written by scripts/evaluate_expert.py);
+    returns ``{track: class, None: default class}``, which Expert accepts.
+    """
+    if str(team) == "new" or str(team).startswith("new:"):
+        import functools
+        from new_driver.driver import NewDriver, load_params
+        if str(team) == "new":
+            return NewDriver
+        path = Path(str(team)[4:])
+        return functools.partial(NewDriver, params=load_params(path if path.is_absolute() else LAUNCH_DIR / path))
+    if str(team).startswith("best:"):
+        path = Path(str(team)[5:])
+        path = path if path.is_absolute() else LAUNCH_DIR / path
+        spec = json.loads(path.read_text())
+        mapping = {track: load_expert_class(t) for track, t in spec["tracks"].items()}
+        mapping[None] = load_expert_class(spec["default"])
+        return mapping
+    if str(team) == "4new":
+        from team4new.agent import Agent4New
+        return Agent4New
     module = importlib.import_module(f"agents.team{team}.agent{team}")
     return getattr(module, f"Agent{team}")
 
@@ -59,6 +89,21 @@ def to_multidiscrete(action: dict, nvec) -> np.ndarray:
     return np.array(label, dtype=np.int64)
 
 
+def to_hybrid(action: dict) -> dict:
+    """Expert dict action -> flattened-v0 hybrid action (exact continuous values).
+
+    ``continuous``: [acceleration, steer] clipped to their bounds; ``discrete``:
+    [brake, drift, fire, nitro, rescue] as 0/1.
+    """
+    spaces = kart_action_space()
+    continuous = []
+    for key in HYBRID_CONTINUOUS_KEYS:
+        low, high = float(spaces[key].low.flat[0]), float(spaces[key].high.flat[0])
+        continuous.append(min(max(float(np.asarray(action[key]).item()), low), high))
+    discrete = [int(bool(np.asarray(action[key]).item())) for key in HYBRID_DISCRETE_KEYS]
+    return {"continuous": np.array(continuous, dtype=np.float32), "discrete": np.array(discrete, dtype=np.int64)}
+
+
 class Expert:
     """Labels the learner's kart from the raw observation.
 
@@ -72,14 +117,23 @@ class Expert:
         self.native_env = env.unwrapped
         self.expert_class = expert_class
         self.expert = None
-        self.nvec = [int(n) for n in env.action_space.nvec]
-        if len(self.nvec) != len(ACTION_KEYS):
-            raise ValueError(f"expected a MultiDiscrete action over {ACTION_KEYS}, got {self.nvec}")
+        if isinstance(env.action_space, gym.spaces.Dict):  # flattened-v0: hybrid labels
+            self.convert = to_hybrid
+        else:
+            nvec = [int(n) for n in env.action_space.nvec]
+            if len(nvec) != len(ACTION_KEYS):
+                raise ValueError(f"expected a MultiDiscrete action over {ACTION_KEYS}, got {nvec}")
+            self.convert = lambda action: to_multidiscrete(action, nvec)
 
     def reset(self):
-        # A new instance clears its timers; its own reset() would restart the env
-        self.expert = self.expert_class(self.native_env)
+        # A new instance clears its timers; its own reset() would restart the env.
+        # Per-track teacher (dict): the class for the track of the race just reset
+        expert_class = self.expert_class
+        if isinstance(expert_class, dict):
+            track = getattr(self.native_env, "current_track", None)
+            expert_class = expert_class.get(track, expert_class[None])
+        self.expert = expert_class(self.native_env)
 
     def __call__(self) -> np.ndarray:
         raw_obs = self.native_env.get_observation(self.native_env.kart_ix, False)
-        return to_multidiscrete(self.expert.choose_action(raw_obs), self.nvec)
+        return self.convert(self.expert.choose_action(raw_obs))

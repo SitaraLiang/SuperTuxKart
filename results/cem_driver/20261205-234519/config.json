@@ -1,0 +1,112 @@
+{
+  "mode": "solo",
+  "opponents": [
+    "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/archive/src/expert_team4",
+    "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/src/dagger_hybrid",
+    "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/src/dagger_baseline"
+  ],
+  "generations": 20,
+  "population": 20,
+  "elite_frac": 0.25,
+  "tracks_per_gen": 17,
+  "init_std": 0.15,
+  "min_std": 0.05,
+  "smoothing": 0.7,
+  "final_seeds": 2,
+  "workers": 4,
+  "seed": 0,
+  "init": "results/cem_driver/20261205-231121/best_params.json",
+  "max_steps": 1500,
+  "course_src": "/Users/sitaraliang/Downloads/sorbonne/M2/RL/tme/pystk_project/src",
+  "output_dir": "/Users/sitaraliang/Downloads/sorbonne/M2/RL/SuperTuxKart/results/cem_driver",
+  "search": {
+    "a_lat": [
+      8.0,
+      60.0
+    ],
+    "a_brake": [
+      5.0,
+      40.0
+    ],
+    "v_top": [
+      25.0,
+      60.0
+    ],
+    "throttle_band": [
+      0.5,
+      6.0
+    ],
+    "brake_margin": [
+      0.5,
+      8.0
+    ],
+    "look_base": [
+      1.0,
+      10.0
+    ],
+    "look_time": [
+      0.1,
+      0.8
+    ],
+    "steer_gain": [
+      1.0,
+      10.0
+    ],
+    "inside_frac": [
+      0.0,
+      0.8
+    ],
+    "offroad_speed": [
+      6.0,
+      25.0
+    ],
+    "nitro_margin": [
+      0.0,
+      10.0
+    ],
+    "curv_smooth": [
+      0.0,
+      15.0
+    ],
+    "entry_frac": [
+      0.0,
+      0.8
+    ],
+    "entry_lead": [
+      0.0,
+      40.0
+    ],
+    "slip_comp": [
+      0.0,
+      1.0
+    ],
+    "max_offset": [
+      0.3,
+      1.0
+    ],
+    "avoid_width": [
+      0.0,
+      3.0
+    ],
+    "pickup_dist": [
+      0.0,
+      30.0
+    ],
+    "kart_shift": [
+      0.0,
+      4.0
+    ],
+    "offroad_factor": [
+      0.8,
+      2.5
+    ],
+    "fire_cone_x": [
+      0.5,
+      5.0
+    ],
+    "fire_cone_z": [
+      5.0,
+      60.0
+    ]
+  }
+}

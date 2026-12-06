@@ -25,6 +25,11 @@ EXCLUDED_TRACKS = ("minigolf", "mines", "stk_enterprise", "xr591")
 #: Order of a flattened MultiDiscrete action: the flattener sorts the keys
 #: (pystk2_gymnasium/wrappers.py, SpaceFlattener)
 ACTION_KEYS = sorted(kart_action_space().spaces)
+#: Hybrid action of ``flattened-v0`` (SpaceFlattener, keys sorted within each
+#: part): continuous = [acceleration, steer], discrete = [brake, drift, fire,
+#: nitro, rescue]
+HYBRID_CONTINUOUS_KEYS = [k for k in ACTION_KEYS if isinstance(kart_action_space()[k], gym.spaces.Box)]
+HYBRID_DISCRETE_KEYS = [k for k in ACTION_KEYS if k not in HYBRID_CONTINUOUS_KEYS]
 
 
 def use_arena_tracks(env: gym.Env) -> gym.Env:
@@ -38,22 +43,53 @@ def use_arena_tracks(env: gym.Env) -> gym.Env:
     return env
 
 
-def make_env(env_name: str, player_name: str, max_steps: int = MAX_EPISODE_STEPS) -> gym.Env:
-    """One learner kart among NUM_KARTS (the others are the game's AI).
+def make_env(env_name: str, player_name: str, max_steps: int = MAX_EPISODE_STEPS,
+             use_ai: bool = False, render_mode: str | None = None,
+             num_kart: int = NUM_KARTS) -> gym.Env:
+    """One learner kart among ``num_kart`` (the others are the game's AI; 1: alone).
 
     The track is random among the arena's tracks at each reset, unless
-    ``set_track(env, track)`` is used.
+    ``set_track(env, track)`` is used. With ``use_ai``, the game's AI drives
+    the learner's kart too (the actions given to step() are ignored).
+    ``render_mode="human"`` opens a game window (scripts/render_race.py).
     """
     env = gym.make(
         env_name,
-        render_mode=None,
-        num_kart=NUM_KARTS,
+        render_mode=render_mode,
+        num_kart=num_kart,
         max_paths=MAX_PATHS,
-        agent=AgentSpec(use_ai=False, name=player_name),
+        agent=AgentSpec(use_ai=use_ai, name=player_name),
         max_episode_steps=max_steps,
         disable_env_checker=True,
     )
     return use_arena_tracks(env)
+
+
+def observation_transform(env: gym.Env):
+    """``raw obs -> wrapped obs`` with the env's own observation wrappers.
+
+    Applies, from the innermost to the outermost, every wrapper of ``env``
+    that transforms observations (e.g. ConstantSizedObservations,
+    PolarObservations, DiscreteActionsWrapper, FlattenerWrapper): the
+    observation of *another* kart (``env.unwrapped.get_observation(ix, ...)``)
+    then gets the same form as the one step() returns for the learner's kart.
+    """
+    wrappers = []
+    w = env
+    while isinstance(w, gym.Wrapper):
+        # Only the transforming wrappers define observation() (not TimeLimit, ...)
+        if callable(getattr(w, "observation", None)):
+            wrappers.append(w)
+        w = w.env
+    wrappers.reverse()
+
+    def transform(raw_obs):
+        obs = raw_obs
+        for wrapper in wrappers:
+            obs = wrapper.observation(obs)
+        return obs
+
+    return transform
 
 
 def all_tracks(env: gym.Env) -> list[str]:
