@@ -6,9 +6,10 @@ action = new driver v1 (driver.py, best_params.json) + learned correction:
     steer        = clip(driver_steer        + scale[1] * r[1], -1, 1)
 
 r in [-1, 1]^2 comes from a tanh-Gaussian policy (SAC actor, trained by RLPD,
-src/rlpd_residual/learn.py) whose mean head starts at zero: at the start the
-agent IS the driver. Buttons (brake, drift, fire, nitro, rescue) are the
-driver's.
+src/rlpd_residual/learn.py) whose mean head starts at zero. The learned
+buttons (config ``buttons``, default nitro and fire) are extra presses:
+pressed = driver's press OR the network's (Bernoulli, starting at p ~ 0.7%).
+At the start the agent IS the driver. Brake, drift, rescue: the driver's.
 
 The environment is ``supertuxkart/full-v0`` (the driver reads the raw
 observation); the network reads the observation of ``flattened-v0``, rebuilt
@@ -34,6 +35,8 @@ MIN_STD = 1e-3
 #: Driver features given to the networks: acceleration, steer (normalised to [-1, 1]), brake, drift, fire, nitro
 BASE_DIM = 6
 BUTTONS = ("brake", "drift", "fire", "nitro", "rescue")
+#: Initial logit of a learned extra press (sigmoid(-5) = 0.7%): starts as the driver
+PRESS_INIT_LOGIT = -5.0
 
 
 class ObservationEncoder(nn.Module):
@@ -91,21 +94,25 @@ def network_input(flat_obs: dict, raw_action: dict) -> tuple[np.ndarray, np.ndar
     return c, np.asarray(flat_obs["discrete"], np.int64)
 
 
-def combine(raw_action: dict, residual: np.ndarray, scale) -> dict:
-    """full-v0 action: the driver's action with the correction added to acceleration and steer."""
+def combine(raw_action: dict, residual: np.ndarray, scale, buttons=(), presses=None) -> dict:
+    """full-v0 action: the driver's action, correction added to acceleration and steer,
+    learned ``buttons`` pressed if the driver OR ``presses`` (0/1, same order) press them."""
     acc = np.asarray(raw_action["acceleration"]).item() + scale[0] * float(residual[0])
     steer = np.asarray(raw_action["steer"]).item() + scale[1] * float(residual[1])
     return {
         "acceleration": np.array([float(np.clip(acc, 0.0, 1.0))], dtype=np.float32),
         "steer": np.array([float(np.clip(steer, -1.0, 1.0))], dtype=np.float32),
-        **{k: int(bool(np.asarray(raw_action[k]).item())) for k in BUTTONS},
+        **{k: int(bool(np.asarray(raw_action[k]).item())
+                  or (presses is not None and k in buttons and presses[list(buttons).index(k)] > 0))
+           for k in BUTTONS},
     }
 
 
 class ResidualActor(nn.Module):
     """(observation, driver action) -> tanh-Gaussian correction r in [-1, 1]^2; mean starts at 0."""
 
-    def __init__(self, continuous_dim, discrete_nvec, scale=(0.3, 0.3), hidden=256, init_std=0.3, min_std=1e-4):
+    def __init__(self, continuous_dim, discrete_nvec, scale=(0.3, 0.3), hidden=256, init_std=0.3, min_std=1e-4,
+                 buttons=("nitro", "fire")):
         super().__init__()
         self.config = {
             "continuous_dim": int(continuous_dim),
@@ -114,7 +121,11 @@ class ResidualActor(nn.Module):
             "hidden": int(hidden),
             "init_std": float(init_std),
             "min_std": float(min_std),
+            "buttons": [str(b) for b in buttons],
         }
+        if any(b not in BUTTONS[:4] for b in buttons):
+            raise ValueError(f"learned buttons must be among {BUTTONS[:4]}, got {buttons}")
+        self.buttons = list(buttons)
         self.encoder = ObservationEncoder(continuous_dim, discrete_nvec)
         self.body = nn.Sequential(
             nn.Linear(self.encoder.output_dim, hidden), nn.ReLU(),
@@ -122,16 +133,22 @@ class ResidualActor(nn.Module):
         )
         self.mean = nn.Linear(hidden, 2)
         self.std = nn.Linear(hidden, 2)
+        self.press = nn.Linear(hidden, len(self.buttons)) if self.buttons else None
         self.min_std = min_std
         with torch.no_grad():  # Start as the driver: zero mean, small constant std
             self.mean.weight.zero_()
             self.mean.bias.zero_()
             self.std.weight.zero_()
             self.std.bias.fill_(math.log(math.expm1(init_std - min_std)))  # softplus^-1
+            if self.press is not None:
+                self.press.weight.zero_()
+                self.press.bias.fill_(PRESS_INIT_LOGIT)
 
     def dist(self, continuous: Tensor, discrete: Tensor):
+        """(mean, std) of the pre-tanh correction, logits of the extra presses (batch, n_buttons)."""
         h = self.body(self.encoder(continuous, discrete))
-        return self.mean(h), F.softplus(self.std(h)) + self.min_std
+        logits = self.press(h) if self.press is not None else h.new_zeros(h.shape[0], 0)
+        return self.mean(h), F.softplus(self.std(h)) + self.min_std, logits
 
     @staticmethod
     def squash(mean: Tensor, std: Tensor):
@@ -142,11 +159,16 @@ class ResidualActor(nn.Module):
         return torch.tanh(u), log_prob
 
     @torch.no_grad()
-    def residual(self, c: np.ndarray, d: np.ndarray, deterministic: bool = True) -> np.ndarray:
-        ct, dt = torch.as_tensor(c).unsqueeze(0), torch.as_tensor(d).unsqueeze(0)
-        mean, std = self.dist(ct, dt)
-        r = torch.tanh(mean) if deterministic else self.squash(mean, std)[0]
-        return r[0].numpy()
+    def residual(self, c: np.ndarray, d: np.ndarray, deterministic: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """(correction r (2), extra presses (n_buttons, 0/1)) for one state."""
+        device = self.mean.weight.device
+        ct, dt = torch.as_tensor(c).unsqueeze(0).to(device), torch.as_tensor(d).unsqueeze(0).to(device)
+        mean, std, logits = self.dist(ct, dt)
+        if deterministic:
+            r, presses = torch.tanh(mean), (logits > 0).float()
+        else:
+            r, presses = self.squash(mean, std)[0], torch.bernoulli(torch.sigmoid(logits))
+        return r[0].cpu().numpy(), presses[0].cpu().numpy()
 
     def save(self, path: Path):
         torch.save({"config": self.config, "state_dict": self.state_dict()}, path)
@@ -154,7 +176,9 @@ class ResidualActor(nn.Module):
     @classmethod
     def load(cls, path: Path) -> "ResidualActor":
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        actor = cls(**checkpoint["config"])
+        config = dict(checkpoint["config"])
+        config.setdefault("buttons", [])  # Saved before learned buttons existed
+        actor = cls(**config)
         actor.load_state_dict(checkpoint["state_dict"])
         actor.eval()
         return actor
@@ -164,11 +188,12 @@ def make_residual_actor(module_dir, observation_space, action_space, new_driver,
     """Deterministic actor(state, raw_obs); ``state`` = a fresh driver per race (pystk_actor.create_state)."""
     policy = ResidualActor.load(Path(checkpoint or Path(module_dir) / "pystk_actor.pth"))
     flatten = make_flattener(observation_space, action_space)
-    scale = policy.config["scale"]
+    scale, buttons = policy.config["scale"], policy.config["buttons"]
 
     def actor(driver, obs):
         raw = driver.choose_action(obs)
         c, d = network_input(flatten(obs), raw)
-        return combine(raw, policy.residual(c, d), scale)
+        r, presses = policy.residual(c, d)
+        return combine(raw, r, scale, buttons, presses)
 
     return actor

@@ -2,8 +2,12 @@
 
 Residual policy learning (Silver et al. 2018; Johannink et al. 2019): the
 executed action is the driver's plus scale * r, r in [-1, 1]^2 from a SAC
-actor whose mean starts at 0, so step 0 IS the driver (rank about 2.4) and RL
-only has to find improvements. Buttons are the driver's.
+actor whose mean starts at 0, plus learned extra presses of --buttons
+(default nitro, fire: pressed if the driver OR the network presses; they
+start at p ~ 0.7%), so step 0 IS the driver (rank about 2.4) and RL only has
+to find improvements. Brake, drift, rescue are the driver's. As in
+rlpd_hybrid (Hybrid SAC), the actor loss takes the exact expectation over the
+2^n press combinations; the critic target samples them.
 
 Learning: RLPD as rlpd_hybrid/learn.py (same critic ensemble with LayerNorm,
 min over --num-min-qs random target critics, symmetric 50/50 sampling,
@@ -31,8 +35,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import math
+
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from stk_common import ROOT
@@ -48,15 +55,41 @@ MODULE_DIR = Path(__file__).resolve().parent
 ROLLOUT_SEED_OFFSET = 3_000_000
 
 
-def critic_update(actor, critic, target, log_alpha, critic_opt, batch, args):
+def combos(n: int, device) -> torch.Tensor:
+    """(2^n, n) all press combinations."""
+    return torch.tensor([[(i >> b) & 1 for b in range(n)] for i in range(2 ** n)], dtype=torch.float32,
+                        device=device)
+
+
+def combo_log_probs(logits: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    """(batch, 2^n) log-probabilities of the press combinations (independent Bernoullis)."""
+    on, off = F.logsigmoid(logits).unsqueeze(1), F.logsigmoid(-logits).unsqueeze(1)
+    return (table * on + (1 - table) * off).sum(dim=-1)
+
+
+def q_all_combos(critic, features, a_cont, table, idx=None):
+    """(members, batch, 2^n): Q of the correction with each press combination."""
+    batch, n = features.shape[0], len(table)
+    f = features.repeat_interleave(n, dim=0)
+    a = torch.cat([a_cont.repeat_interleave(n, dim=0), table.repeat(batch, 1)], dim=1)
+    return critic.q(f, a, idx).view(-1, batch, n)
+
+
+def to_device(batch, device):
+    return tuple(x.to(device) for x in batch)
+
+
+def critic_update(actor, critic, target, log_alpha, log_alpha_b, critic_opt, batch, args):
     c, d, a, r, c2, d2, terminated = batch
     with torch.no_grad():
-        mean2, std2 = actor.dist(c2, d2)
+        mean2, std2, logits2 = actor.dist(c2, d2)
         a2, log_prob2 = actor.squash(mean2, std2)
-        idx = torch.randperm(critic.n)[: args.num_min_qs]
-        q2 = target.q(target.encoder(c2, d2), a2, idx).min(dim=0).values
+        presses2 = torch.bernoulli(torch.sigmoid(logits2))
+        idx = torch.randperm(critic.n, device=c.device)[: args.num_min_qs]
+        q2 = target.q(target.encoder(c2, d2), torch.cat([a2, presses2], dim=1), idx).min(dim=0).values
         if args.backup_entropy:
-            q2 = q2 - log_alpha.exp() * log_prob2
+            log_presses2 = (presses2 * F.logsigmoid(logits2) + (1 - presses2) * F.logsigmoid(-logits2)).sum(1)
+            q2 = q2 - log_alpha.exp() * log_prob2 - log_alpha_b.exp() * log_presses2
         y = r.squeeze(1) + args.discount * (1 - terminated.squeeze(1)) * q2
     q = critic.q(critic.encoder(c, d), a)
     loss = ((q - y.unsqueeze(0)) ** 2).mean(dim=1).sum()
@@ -69,20 +102,26 @@ def critic_update(actor, critic, target, log_alpha, critic_opt, batch, args):
     return loss.item(), q.mean().item()
 
 
-def actor_update(actor, critic, log_alpha, actor_opt, alpha_opt, c, d, args):
-    mean, std = actor.dist(c, d)
+def actor_update(actor, critic, log_alpha, log_alpha_b, actor_opt, alpha_opt, c, d, table, args):
+    mean, std, logits = actor.dist(c, d)
     a, log_prob = actor.squash(mean, std)
-    q = critic.q(critic.encoder(c, d), a).mean(dim=0)  # Mean over the ensemble (RLPD)
-    loss = (log_alpha.exp().detach() * log_prob - q).mean()
+    log_p = combo_log_probs(logits, table)
+    p = log_p.exp()
+    q = q_all_combos(critic, critic.encoder(c, d), a, table).mean(dim=0)  # Mean over the ensemble (RLPD)
+    alpha, alpha_b = log_alpha.exp().detach(), log_alpha_b.exp().detach()
+    loss = (alpha * log_prob + (p * (alpha_b * log_p - q)).sum(dim=1)).mean()
     actor_opt.zero_grad()
     loss.backward()
     actor_opt.step()
     entropy = -log_prob.detach()
-    alpha_loss = log_alpha.exp() * (entropy - args.target_entropy).mean()
+    entropy_b = -(p * log_p).sum(dim=1).detach()
+    alpha_loss = (log_alpha.exp() * (entropy - args.target_entropy).mean()
+                  + log_alpha_b.exp() * (entropy_b - args.button_target_entropy).mean())
     alpha_opt.zero_grad()
     alpha_loss.backward()
     alpha_opt.step()
-    return loss.item(), entropy.mean().item(), a.detach().abs().mean().item()
+    return (loss.item(), entropy.mean().item(), a.detach().abs().mean().item(), entropy_b.mean().item(),
+            torch.sigmoid(logits).detach().mean().item() if logits.shape[1] else 0.0)
 
 
 def parse_args():
@@ -93,6 +132,11 @@ def parse_args():
     parser.add_argument("--scale", type=float, nargs=2, default=[0.3, 0.3],
                         help="Largest correction of acceleration and of steer (env units)")
     parser.add_argument("--init-std", type=float, default=0.3, help="Initial pre-tanh std of the correction")
+    parser.add_argument("--buttons", nargs="*", default=["nitro", "fire"],
+                        help="Learned extra presses (among brake, drift, fire, nitro; none: only the correction)")
+    parser.add_argument("--button-target-entropy", type=float, default=None,
+                        help="Nats over the learned presses (default: 10%% of the max, n ln 2)")
+    parser.add_argument("--device", default="cpu", help="cpu, cuda, cuda:1, mps (networks and updates)")
     parser.add_argument("--utd", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--num-qs", type=int, default=10)
@@ -122,8 +166,15 @@ def main():
     (run_dir / "checkpoints").mkdir(parents=True)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    device = torch.device(args.device)
+    n_buttons = len(args.buttons)
+    if args.button_target_entropy is None:
+        args.button_target_entropy = 0.1 * n_buttons * math.log(2)
+    table = combos(n_buttons, device)
 
     offline = Buffer.from_offline(args.offline.resolve(), args.overtake_bonus)
+    if offline.a.shape[1] == 2 and n_buttons:  # The driver made no extra press: zeros
+        offline.a = np.concatenate([offline.a, np.zeros((offline.capacity, n_buttons), np.float32)], axis=1)
     env = make_env(env_name, player_name, args.max_steps)
     flatten = make_flattener(env.observation_space, env.action_space)
     obs, _ = env.reset(seed=ROLLOUT_SEED_OFFSET + args.seed * 1_000_000)
@@ -134,16 +185,19 @@ def main():
 
     mean = torch.as_tensor(offline.c[: offline.size].mean(axis=0))
     std = torch.as_tensor(offline.c[: offline.size].std(axis=0)).clamp_min(MIN_STD)
-    actor = ResidualActor(len(c), nvec, args.scale, args.hidden, args.init_std, args.min_std)
-    critic = CriticEnsemble(len(c), nvec, 2, args.num_qs, args.hidden)
+    actor = ResidualActor(len(c), nvec, args.scale, args.hidden, args.init_std, args.min_std, args.buttons)
+    critic = CriticEnsemble(len(c), nvec, 2 + n_buttons, args.num_qs, args.hidden)
     actor.encoder.set_statistics(mean, std)
     critic.encoder.set_statistics(mean, std)
+    actor, critic = actor.to(device), critic.to(device)
     target = copy.deepcopy(critic)
-    log_alpha = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, requires_grad=True)
+    log_alpha = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, device=device, requires_grad=True)
+    log_alpha_b = torch.tensor(np.log(args.init_temperature), dtype=torch.float32, device=device,
+                               requires_grad=True)
     actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
-    alpha_opt = torch.optim.Adam([log_alpha], lr=args.lr)
-    online = Buffer(args.buffer, len(c), len(d), 2)
+    alpha_opt = torch.optim.Adam([log_alpha, log_alpha_b], lr=args.lr)
+    online = Buffer(args.buffer, len(c), len(d), 2 + n_buttons)
 
     races = eval_races(args.eval_tracks or all_tracks(env), 1, balanced=True)
     write_json(run_dir / "config.json", {**vars(args), "env_name": env_name, "num_karts": NUM_KARTS,
@@ -152,7 +206,8 @@ def main():
     history_file = (run_dir / "history.csv").open("w", newline="")
     history = csv.DictWriter(history_file, fieldnames=[
         "env_steps", "races", "train_finish_rate", "train_mean_rank", "critic_loss", "q_mean", "actor_loss",
-        "entropy", "mean_abs_correction", "alpha", "eval_finish_rate", "eval_mean_rank", "eval_mean_steps_finished",
+        "entropy", "mean_abs_correction", "press_entropy", "press_prob", "alpha", "alpha_buttons",
+        "eval_finish_rate", "eval_mean_rank", "eval_mean_steps_finished",
         "seconds",
     ])
     history.writeheader()
@@ -170,7 +225,8 @@ def main():
         def act(o):
             raw = drivers[-1].choose_action(o)
             cc, dd = network_input(flatten(o), raw)
-            return combine(raw, actor.residual(cc, dd), args.scale)
+            r, presses = actor.residual(cc, dd)
+            return combine(raw, r, args.scale, args.buttons, presses)
 
         results = evaluate(env, act, races, on_reset=lambda: drivers.append(create_state()))
         for r in results:
@@ -208,8 +264,8 @@ def main():
         start = time.time()
         progress = tqdm(range(1, args.steps + 1), desc="Residual RLPD", unit="step", mininterval=5)
         for step in progress:
-            residual = actor.residual(c, d, deterministic=False)
-            action = combine(raw, residual, args.scale)
+            residual, presses = actor.residual(c, d, deterministic=False)
+            action = combine(raw, residual, args.scale, args.buttons, presses)
             obs, reward, terminated, truncated, info = env.step(action)
             new_position = int(info.get("position", NUM_KARTS))
             gained = 0 if position is None else position - new_position
@@ -217,7 +273,7 @@ def main():
             next_raw = driver.choose_action(obs)  # Once per observation (the driver keeps counters)
             c2, d2 = network_input(flatten(obs), next_raw)
             if not action["rescue"]:
-                online.add(c, d, residual, float(reward) + args.overtake_bonus * gained, c2, d2, float(terminated))
+                online.add(c, d, np.concatenate([residual, presses]), float(reward) + args.overtake_bonus * gained, c2, d2, float(terminated))
             raw, c, d = next_raw, c2, d2
             if terminated or truncated:
                 window["finished"].append(bool(terminated))
@@ -228,11 +284,12 @@ def main():
 
             if online.size >= args.batch_size // 2:
                 for _ in range(args.utd):
-                    batch = mixed_batch(online, offline, args.batch_size)
-                    window["critic"].append(critic_update(actor, critic, target, log_alpha, critic_opt, batch, args))
+                    batch = to_device(mixed_batch(online, offline, args.batch_size), device)
+                    window["critic"].append(critic_update(actor, critic, target, log_alpha, log_alpha_b, critic_opt,
+                                                          batch, args))
                 if step > args.actor_delay:
-                    window["actor"].append(actor_update(actor, critic, log_alpha, actor_opt, alpha_opt,
-                                                        batch[0], batch[1], args))
+                    window["actor"].append(actor_update(actor, critic, log_alpha, log_alpha_b, actor_opt, alpha_opt,
+                                                        batch[0], batch[1], table, args))
 
             if step % args.log_every == 0 or step % args.eval_every == 0 or step == args.steps:
                 mean_of = lambda rows, i: round(float(np.mean([r[i] for r in rows])), 4) if rows else ""  # noqa: E731
@@ -242,7 +299,9 @@ def main():
                     "train_mean_rank": round(float(np.mean(window["ranks"])), 3) if window["ranks"] else "",
                     "critic_loss": mean_of(window["critic"], 0), "q_mean": mean_of(window["critic"], 1),
                     "actor_loss": mean_of(window["actor"], 0), "entropy": mean_of(window["actor"], 1),
-                    "mean_abs_correction": mean_of(window["actor"], 2), "alpha": round(log_alpha.exp().item(), 5),
+                    "mean_abs_correction": mean_of(window["actor"], 2), "press_entropy": mean_of(window["actor"], 3),
+                    "press_prob": mean_of(window["actor"], 4), "alpha": round(log_alpha.exp().item(), 5),
+                    "alpha_buttons": round(log_alpha_b.exp().item(), 5),
                 }
                 if step % args.eval_every == 0 or step == args.steps:
                     progress.set_postfix_str(f"evaluating {len(races)} races")
