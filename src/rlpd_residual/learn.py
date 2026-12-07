@@ -75,6 +75,19 @@ def q_all_combos(critic, features, a_cont, table, idx=None):
     return critic.q(f, a, idx).view(-1, batch, n)
 
 
+def mixed_batch_mc(online, offline, offline_mc: np.ndarray, batch_size: int):
+    """RLPD's 50/50 batch plus each row's Cal-QL bound: the MC return-to-go for offline rows,
+    -inf (no bound: plain CQL) for online rows."""
+    n_online = batch_size // 2
+    on = online.sample(n_online)
+    ix = np.random.randint(0, offline.size, batch_size - n_online)
+    f = lambda x: torch.as_tensor(x[ix], dtype=torch.float32)  # noqa: E731
+    i = lambda x: torch.as_tensor(x[ix], dtype=torch.long)  # noqa: E731
+    off = (f(offline.c), i(offline.d), f(offline.a), f(offline.r), f(offline.c2), i(offline.d2), f(offline.terminated))
+    mc = torch.cat([torch.full((n_online,), float("-inf")), torch.as_tensor(offline_mc[ix])])
+    return tuple(torch.cat(pair) for pair in zip(on, off)) + (mc,)
+
+
 def to_device(batch, device):
     return tuple(x.to(device) for x in batch)
 
@@ -161,6 +174,11 @@ def parse_args():
     parser.add_argument("--actor-delay", type=int, default=10_000, help="Env steps with critics only (warm-up)")
     parser.add_argument("--init-pretrained", type=Path,
                         help="pretrained.pt from rlpd_residual.pretrain (Cal-QL): start from its actor and critics")
+    parser.add_argument("--cql-alpha", type=float, default=0.0,
+                        help="Keep the Cal-QL loss online (Cal-QL paper fine-tuning) with this weight; "
+                             "0: plain RLPD critic update (WSRL style). Use the pretraining's value (5)")
+    parser.add_argument("--cql-samples", type=int, default=10)
+    parser.add_argument("--cql-temperature", type=float, default=1.0)
     parser.add_argument("--min-std", type=float, default=1e-4)
     parser.add_argument("--overtake-bonus", type=float, default=1.0)
     parser.add_argument("--buffer", type=int, default=1_000_000)
@@ -228,6 +246,12 @@ def main():
     critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr)
     alpha_opt = torch.optim.Adam([log_alpha, log_alpha_b], lr=args.lr)
     online = Buffer(args.buffer, len(c), len(d), 2 + n_buttons)
+    offline_mc = None
+    if args.cql_alpha > 0:  # Cal-QL online: offline rows bounded by their MC return-to-go (as in pretrain.py)
+        from .pretrain import OfflineData, calql_critic_update
+        args.calibrate = True
+        offline_mc = OfflineData(args.offline.resolve(), n_buttons, args.overtake_bonus, args.discount,
+                                 "cpu").mc.numpy()
 
     races = eval_races(args.eval_tracks or all_tracks(env), 1, balanced=True)
     if args.eval_slots == "rotate":  # 1 race per track, start slot 0, 1, 2, 3, 0, ... across tracks
@@ -317,9 +341,15 @@ def main():
 
             if online.size >= args.batch_size // 2:
                 for _ in range(args.utd):
-                    batch = to_device(mixed_batch(online, offline, args.batch_size), device)
-                    window["critic"].append(critic_update(actor, critic, target, log_alpha, log_alpha_b, critic_opt,
-                                                          batch, args))
+                    if offline_mc is not None:
+                        batch = to_device(mixed_batch_mc(online, offline, offline_mc, args.batch_size), device)
+                        td, _, q_data, _ = calql_critic_update(actor, critic, target, critic_opt, batch,
+                                                               n_buttons, args)
+                        window["critic"].append((td, q_data))
+                    else:
+                        batch = to_device(mixed_batch(online, offline, args.batch_size), device)
+                        window["critic"].append(critic_update(actor, critic, target, log_alpha, log_alpha_b,
+                                                              critic_opt, batch, args))
                 if step > args.actor_delay:
                     window["actor"].append(actor_update(actor, critic, log_alpha, log_alpha_b, actor_opt, alpha_opt,
                                                         batch[0], batch[1], table, args))
