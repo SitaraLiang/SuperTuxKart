@@ -287,7 +287,7 @@ def main():
 
     try:
         reference = evaluate_and_keep(0)
-        tqdm.write(f"Step 0 (= new driver v1, correction 0): {reference}")
+        tqdm.write(f"Step 0 ({'Cal-QL pretrained actor' if args.init_pretrained else '= new driver v1, correction 0'}): {reference}")
         history.writerow({"env_steps": 0, **eval_row(reference)})
         history_file.flush()
 
