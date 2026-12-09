@@ -178,7 +178,9 @@ def _scalar(value, default=0.0) -> float:
 class NewDriver:
     """``choose_action(obs) -> dict`` (course expert interface); one per race."""
 
-    def __init__(self, env=None, params: dict | None = None, per_track: bool = True):
+    def __init__(self, env=None, params: dict | None = None, per_track: bool = True, zones: bool = True):
+        self.use_zones = zones
+        self.zones = []
         self.env = env  # Unused: kept for the course experts' constructor (stk_common.experts)
         self.p = {**PARAMS, **(params or {})}
         self.per_track = load_per_track() if per_track else {}
@@ -356,6 +358,8 @@ class NewDriver:
             self.track = recognise_track(obs, self.per_track) or ""
             if self.track:
                 self.p = {**self.p, **self.per_track[self.track]["params"]}
+            # Hidden obstacles (scripts/find_hidden_obstacles.py)
+            self.zones = self.per_track.get(self.track, {}).get("zones", []) if self.use_zones and self.track else []
         p = self.p
         velocity = np.asarray(obs.get("velocity", [0, 0, 0]), dtype=np.float64).reshape(-1)[[0, 2]]
         speed = float(np.linalg.norm(np.asarray(obs.get("velocity", [0, 0, 0]), dtype=np.float64)))
@@ -389,6 +393,7 @@ class NewDriver:
         offset += self.traffic_shift(obs, target + offset * right, energy, holding)
         if p["block_dist"] > 0 and abs(turn) <= p["block_max_curv"] and abs(coming) <= p["block_max_curv"]:
             offset += self.block_shift(obs)
+        offset = self.zone_offset(obs, offset)
         limit = p["max_offset"] * width
         if p["wall_margin"] > 0:  # v3: never aim closer than wall_margin to the road edge
             limit = max(0.0, min(limit, width - p["wall_margin"]))
@@ -435,6 +440,20 @@ class NewDriver:
         if self.steps <= p["start_delay"]:  # Rocket start
             action.update(acceleration=0.0, brake=False, nitro=False)
         return action
+
+    def zone_offset(self, obs, offset: float) -> float:
+        """Keep at least zone["gap"] m to the side of a hidden obstacle's hit position (lateral, m, > 0 right)."""
+        if not self.zones:
+            return offset
+        d = _scalar(obs.get("distance_down_track"))
+        for z in self.zones:
+            if z["start"] - z.get("lead", 30.0) <= d <= z["end"] + z.get("tail", 5.0):
+                if "target" in z:  # Drive at this lateral position (m, > 0 right of the path centre)
+                    offset = float(z["target"])
+                    continue
+                lat, gap = z["lateral"], z.get("gap", 3.0)
+                offset = max(offset, lat + gap) if lat < 0 else min(offset, lat - gap)
+        return offset
 
     def remaining(self, obs):
         """Metres to the finish (1 lap), or None (unknown / still behind the start line)."""
