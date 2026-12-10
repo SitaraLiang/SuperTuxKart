@@ -12,6 +12,7 @@ src/driver_v4/ to use it.
 
     PYTHONPATH=src uv run python scripts/tune_v4_cma.py --tracks olivermath --generations 1 --population 4 --seeds 1 --check-seeds 1  # smoke
     PYTHONPATH=src uv run python scripts/tune_v4_cma.py --opponents 3 --seeds 6 --check-seeds 8 --workers 16                       # all
+    PYTHONPATH=src uv run python scripts/tune_v4_cma.py --search line --rank-weight 10 --workers 16   # racing line + wall_margin
 """
 
 import argparse
@@ -41,7 +42,20 @@ SEARCH_V4 = {
     "kart_clear": (1.0, 3.5),
     "side_z": (1.0, 5.0),
     "side_x": (1.5, 4.0),
+    "side_steer": (0.0, 0.4),
 }
+#: --search line: the racing line only (skid and v4 passing off), for the flash_v3 driver.
+#: Solo tuning made the line hug the edges (no risk without opponents); here it races opponents.
+SEARCH_LINE = {
+    "inside_frac": (0.0, 0.8),
+    "entry_frac": (0.0, 0.5),
+    "entry_lead": (0.0, 30.0),
+    "max_offset": (0.2, 1.0),
+    "wall_margin": (0.5, 4.0),
+}
+#: A centred line, also checked at the end of --search line
+CENTRED = {"inside_frac": 0.0, "entry_frac": 0.0, "max_offset": 0.3}
+SEARCH = SEARCH_V4  # Set by --search
 INTEGER = {"skid_min_hold", "skid_max_hold"}
 TUNE_SEED_OFFSET = 10_000_000
 CHECK_SEED_OFFSET = 11_000_000
@@ -56,7 +70,10 @@ def race(params: dict, track: str, seed: int, opponents: int, max_steps: int) ->
     try:
         set_track(env, track)
         obs, _ = env.reset(seed=seed)
+        params = dict(params)
+        zones = params.pop("_zones", [])
         driver = NewDriver(params=params, per_track=False)
+        driver.zones = zones  # Hidden-obstacle zones of the track (per_track=False skips them)
         steps, done, terminated, info = 0, False, False, {}
         while not done:
             a = driver.choose_action(obs)
@@ -73,14 +90,14 @@ def race(params: dict, track: str, seed: int, opponents: int, max_steps: int) ->
 
 def to_params(base: dict, u: np.ndarray) -> dict:
     out = dict(base)
-    for x, (key, (lo, hi)) in zip(np.clip(u, 0.0, 1.0), SEARCH_V4.items()):
+    for x, (key, (lo, hi)) in zip(np.clip(u, 0.0, 1.0), SEARCH.items()):
         v = lo + float(x) * (hi - lo)
         out[key] = int(round(v)) if key in INTEGER else v
     return out
 
 
 def to_unit(params: dict) -> np.ndarray:
-    return np.array([(float(params[k]) - lo) / (hi - lo) for k, (lo, hi) in SEARCH_V4.items()]).clip(0, 1)
+    return np.array([(float(params[k]) - lo) / (hi - lo) for k, (lo, hi) in SEARCH.items()]).clip(0, 1)
 
 
 def evaluate(pool, sets, track, seeds, args):
@@ -97,9 +114,16 @@ def evaluate(pool, sets, track, seeds, args):
 def tune_track(pool, track, table, args, run_dir):
     from driver_v4.driver import PARAMS
 
-    v3 = {**PARAMS, **table.get(track, {}).get("params", {})}
-    base = {**v3, "skid": 0, "kart_v4": 0}           # = v3 merged
-    start = {**v3, "skid": 1, "kart_v4": 1}          # v4 defaults
+    v3 = {**PARAMS, **table.get(track, {}).get("params", {}), "_zones": table.get(track, {}).get("zones", [])}
+    base = {**v3, "skid": 0, "kart_v4": 0}           # = v3 merged (flash_v3's driver)
+    if args.search == "line":
+        start = base                                 # Search from the current line
+        names = ["v3", "centred", "line_best", "line_mean"]
+        extra = [{**base, **CENTRED}]
+    else:
+        start = {**v3, "skid": 1, "kart_v4": 1}      # v4 defaults
+        names = ["v3", "v4_default", "v4_best", "v4_mean"]
+        extra = [start]
     rng = np.random.default_rng(args.seed + (TRACKS.index(track) if track in TRACKS else 0))
     seeds = [TUNE_SEED_OFFSET + s for s in range(args.seeds)]
     es = CMAES(to_unit(start), args.sigma, args.population)
@@ -117,8 +141,7 @@ def tune_track(pool, track, table, args, run_dir):
               f"({time.time() - t0:.0f} s)", flush=True)
     mean_set = to_params(start, es.mean)
     check = [CHECK_SEED_OFFSET + s for s in range(args.check_seeds)]
-    names = ["v3", "v4_default", "v4_best", "v4_mean"]
-    sets = [base, start, best, mean_set]
+    sets = [base, *extra, best, mean_set]
     res = evaluate(pool, sets, track, check, args)
     k = int(np.argmin([r[0] for r in res]))
     result = {"track": track, "kept": names[k], "check": {n: {"score": r[0], "steps": r[1], "rank": r[2]}
@@ -133,6 +156,8 @@ def tune_track(pool, track, table, args, run_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tracks", nargs="+", default=TRACKS)
+    ap.add_argument("--search", choices=["v4", "line"], default="v4",
+                    help="v4: skid + passing settings; line: racing line + wall_margin (skid / passing off)")
     ap.add_argument("--opponents", type=int, default=3, help="AI karts in each race")
     ap.add_argument("--rank-weight", type=float, default=30.0, help="steps per place in the score")
     ap.add_argument("--generations", type=int, default=12)
@@ -146,17 +171,19 @@ def main():
     ap.add_argument("--table", type=Path, default=ROOT / "src" / "driver_v4" / "per_track_params.json")
     ap.add_argument("--output-dir", type=Path, default=ROOT / "results" / "tune_v4")
     args = ap.parse_args()
+    global SEARCH
+    SEARCH = SEARCH_LINE if args.search == "line" else SEARCH_V4
 
     table = json.loads(args.table.read_text())
     run_dir = (args.output_dir / datetime.now().strftime("%Y%m%d-%H%M%S")).resolve()
     run_dir.mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({**{k: str(v) for k, v in vars(args).items()},
-                                                     "search": SEARCH_V4}, indent=1))
+                                                     "search": SEARCH}, indent=1))
     out = {}
     with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as pool:
         for track in args.tracks:
             r = tune_track(pool, track, table, args, run_dir)
-            out[track] = {**table.get(track, {}), "params": r["params"]}
+            out[track] = {**table.get(track, {}), "params": {k: v for k, v in r["params"].items() if k != "_zones"}}
             (run_dir / "per_track_params.json").write_text(json.dumps(out, indent=1))
     print(f"Saved {run_dir / 'per_track_params.json'}")
 
