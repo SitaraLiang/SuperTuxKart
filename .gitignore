@@ -9,3 +9,6 @@ scripts/evaluate_dagger.pys
 results/
 video.mp4
 .DS_Store
+# Not pushed
+archive/
+report/

@@ -1,7 +1,7 @@
 """The new driver (driver.py) as a pystk2 agent, to race it in the arena format.
 
     uv run pystk2 race --num-karts 4 --laps 1 --max-paths 20 --max-steps 3000 \\
-        --action-timeout 1 src/new_driver archive/src/expert_team4 src/dagger_hybrid
+        --action-timeout 1 src/expert_v2 src/expert_team4 src/dagger_hybrid
 """
 
 from pathlib import Path
@@ -14,7 +14,7 @@ from .driver import NewDriver, load_params
 
 #: Raw dict observations and actions
 env_name = "supertuxkart/full-v0"
-player_name = "new-driver-v1"
+player_name = "new-driver"
 
 #: Tuned parameters (scripts/cem_driver.py), if copied next to this file
 PARAMS_FILE = Path(__file__).resolve().parent / "best_params.json"

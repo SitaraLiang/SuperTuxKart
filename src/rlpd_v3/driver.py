@@ -78,6 +78,7 @@ PARAMS = {
     "wrong_way_steps": 15,  # path direction behind the kart this many steps -> rescue
     "stuck_window": 40,     # steps with less than 0.5 m progress -> rescue
     "rescue_cooldown": 60,
+    "stuck_progress": 0.5,  # m: less progress than this over stuck_window steps -> stuck -> rescue
     # Items held
     "nitro_margin": 3.0,    # nitro when the allowed speed is this much above the speed
     "nitro_max_steer": 0.3,
@@ -89,6 +90,28 @@ PARAMS = {
     "gum_behind": 20.0,     # m: a kart this close behind -> raise the bubblegum shield
     "cake_dist": 60.0,      # m: a kart ahead this close -> fire the (homing) cake
     "swatter_dist": 8.0,    # m: a kart this close -> use the swatter
+    "shot_dist": 0.0,       # m: bowling ball / plunger at any kart ahead within this (0: narrow fire cone only)
+    "shot_width": 4.0,      # m: ... and within this sideways
+    "avoid_min": 0.0,       # m: hazards ahead on the line -> move at least this much (0: only the missing clearance)
+    "hazard_near": 0.0,     # m: a hazard this close on our path -> also steer away directly (0: off)
+    "hazard_steer": 0.3,    # ... by this much
+    "gum_final_dist": 0.0,  # m: leading -> keep the bubblegum, raise the shield only this close to the finish
+                            #    (or when chased); 0: raise it as soon as leading
+    "ball_view": 0.0,       # m: rubber ball / parachute / anvil at a kart ahead within this (0: lead_view)
+    "smart_switch": 0,      # 1: use the switch (boxes <-> bananas) only when it helps (see use_item)
+    "switch_max_hold": 300, # steps: ... but never keep it longer than this
+    "lead_items": 0,        # 1: when leading, use up items useless in 1st (rubber ball, parachute, anvil) at once
+    "lead_box_width": 0.0,  # m: when leading with no item, reach this far sideways for item boxes (0: pickup_width)
+    "plunger_dist": 0.0,    # m: plunger at once at any kart ahead within this, any side (0: as bowling)
+    # Side bump: push a kart right beside us toward its road edge (bump_steer 0: off)
+    "bump_steer": 0.0,      # steer added toward the kart
+    "bump_x": 2.5,          # m: kart within this sideways ...
+    "bump_z": 2.0,          # ... and +- this along us
+    "bump_edge": 3.0,       # m: only if the kart is this close to its road edge (pushing it off)
+    "bump_min_speed": 12.0, # m/s
+    "bump_max_steer": 0.3,  # only on near-straights (|driver steer| below this)
+    "bump_steps": 4,        # steps per bump
+    "bump_cooldown": 15,    # steps between bumps
     # v3: walls and unsticking
     "wall_margin": 1.5,     # m: the target stays this far inside the road edge (0: off)
     "unstick_speed": 2.0,   # m/s: slower than this ...
@@ -201,6 +224,11 @@ class NewDriver:
         self.reverse_steer = 0.0
         self.drift_left = 0
         self.drift_wait = 0
+        self.bump_left = 0
+        self.bump_dir = 0.0
+        self.bump_wait = 0
+        self.switch_held = 0
+        self.chase_box = 0   # steps left to go and collect the box our switch just created
 
     def reset(self):
         self.reset_state()
@@ -321,6 +349,11 @@ class NewDriver:
             return float(target[0]) * min(max(z, 0.0), tz) / tz
 
         shift = 0.0
+        box_width = p["pickup_width"]
+        if p["lead_box_width"] > 0:  # Leading (no kart ahead in view): reach further for boxes (bubblegum shield)
+            ks = np.asarray(obs.get("karts_position", []), dtype=np.float64).reshape(-1, 3)
+            if not ((ks[:, 2] > 0) & (np.hypot(ks[:, 0], ks[:, 2]) < p["lead_view"])).any():
+                box_width = max(box_width, p["lead_box_width"])
         items = np.asarray(obs.get("items_position", []), dtype=np.float64).reshape(-1, 3)
         types = np.asarray(obs.get("items_type", []), dtype=np.int64).reshape(-1)
         pickup = None
@@ -331,12 +364,19 @@ class NewDriver:
             if kind in HAZARDS and z < p["avoid_dist"] and abs(dx) < p["avoid_width"]:
                 # Move away by the missing clearance (an item straight ahead: toward the centre side)
                 side = -math.copysign(1.0, dx) if abs(dx) > 1e-3 else -math.copysign(1.0, float(target[0]) or 1.0)
-                shift += side * (p["avoid_width"] - abs(dx))
-            elif (z < p["pickup_dist"] and abs(dx) < p["pickup_width"] and pickup is None
-                  and ((kind in NITRO_ITEMS and energy < 1.0) or (kind == BONUS_BOX and not holding))):
+                shift += side * max(p["avoid_width"] - abs(dx), p["avoid_min"])
+            elif (z < p["pickup_dist"] and pickup is None
+                  and ((kind in NITRO_ITEMS and energy < 1.0 and abs(dx) < p["pickup_width"])
+                       or (kind == BONUS_BOX and not holding and abs(dx) < box_width))):
                 pickup = dx  # The closest wanted item only (items are sorted by distance)
         if pickup is not None and shift == 0.0:  # Never steer into a pickup while avoiding a hazard
             shift = pickup
+        if self.chase_box > 0:  # Our switch just turned a banana into a box: steer to the nearest box ahead
+            self.chase_box -= 1
+            boxes = [(z, x - line_x(z)) for (x, _, z), kind in zip(items[: len(types)], types[: len(items)])
+                     if kind == BONUS_BOX and 0 < z < 25 and abs(x - line_x(z)) < 6.0]
+            if boxes and not holding:
+                shift = min(boxes)[1]
 
         karts = np.asarray(obs.get("karts_position", []), dtype=np.float64).reshape(-1, 3)
         for x, _, z in karts:
@@ -399,6 +439,10 @@ class NewDriver:
             limit = max(0.0, min(limit, width - p["wall_margin"]))
         offset = float(np.clip(offset, -limit, limit))
         action["steer"] = self.steer_to(target + offset * right, velocity, speed)
+        if p["bump_steer"] > 0:
+            self.bump(obs, action, speed, lateral, half_width)
+        if p["hazard_near"] > 0:
+            self.dodge(obs, action)
 
         # Speed profile
         allowed = self.allowed_speed(s, k)
@@ -448,6 +492,9 @@ class NewDriver:
         d = _scalar(obs.get("distance_down_track"))
         for z in self.zones:
             if z["start"] - z.get("lead", 30.0) <= d <= z["end"] + z.get("tail", 5.0):
+                if "bias" in z:  # Shift the whole line by this much (m, > 0 right)
+                    offset += float(z["bias"])
+                    continue
                 if "target" in z:  # Drive at this lateral position (m, > 0 right of the path centre)
                     offset = float(z["target"])
                     continue
@@ -494,6 +541,43 @@ class NewDriver:
             if self.drift_left == 0:
                 self.drift_wait = p["drift_cooldown"]
 
+    def dodge(self, obs: dict, action: dict):
+        """A banana / bubblegum close ahead on our path: steer away from it directly."""
+        p = self.p
+        items = np.asarray(obs.get("items_position", []), dtype=np.float64).reshape(-1, 3)
+        types = np.asarray(obs.get("items_type", []), dtype=np.int64).reshape(-1)
+        for (x, _, z), kind in zip(items[: len(types)], types[: len(items)]):
+            if kind in HAZARDS and 0 < z < p["hazard_near"] and abs(x) < p["avoid_width"]:
+                side = -math.copysign(1.0, x) if abs(x) > 0.2 else -math.copysign(1.0, action["steer"] or 1.0)
+                action["steer"] = float(np.clip(action["steer"] + side * p["hazard_steer"], -1, 1))
+                return
+
+    def bump(self, obs: dict, action: dict, speed: float, lateral: float, half_width: float):
+        """Push a kart right beside us toward its road edge (it is the one near the edge, not us)."""
+        p = self.p
+        if self.bump_left > 0:
+            self.bump_left -= 1
+            action["steer"] = float(np.clip(action["steer"] + self.bump_dir * p["bump_steer"], -1, 1))
+            if self.bump_left == 0:
+                self.bump_wait = p["bump_cooldown"]
+            return
+        if self.bump_wait > 0:
+            self.bump_wait -= 1
+            return
+        if speed < p["bump_min_speed"] or abs(action["steer"]) > p["bump_max_steer"]:
+            return
+        karts = np.asarray(obs.get("karts_position", []), dtype=np.float64).reshape(-1, 3)
+        for x, _, z in karts:
+            if abs(z) < p["bump_z"] and 0.5 < abs(x) < p["bump_x"]:
+                side = math.copysign(1.0, x)                     # > 0: the kart is on our right
+                kart_lat = lateral + x                           # its offset from the path centre
+                edge = half_width - side * kart_lat              # its distance to the road edge on its side
+                own_room = half_width - side * lateral           # our own room on that side
+                if edge < p["bump_edge"] and own_room > 1.5:
+                    self.bump_dir, self.bump_left = side, p["bump_steps"]
+                    action["steer"] = float(np.clip(action["steer"] + side * p["bump_steer"], -1, 1))
+                    return
+
     def use_item(self, obs: dict, karts: np.ndarray, straight: bool) -> bool:
         """v3: fire depending on the item held (pystk2 Powerup.Type)."""
         p = self.p
@@ -508,19 +592,55 @@ class NewDriver:
             shielded = (_scalar(obs.get("shield_time")) > 0
                         or int(_scalar(obs.get("attachment"), ATTACH_NOTHING)) == ATTACH_BUBBLEGUM_SHIELD)
             chased = bool(((z < 0) & (dist < p["gum_behind"])).any())
-            return not shielded and (not ahead or chased)
+            if shielded:
+                return False
+            if chased:
+                return True
+            if not ahead and p["gum_final_dist"] > 0:  # Leading: keep it for the final stretch
+                remaining = self.remaining(obs)
+                return remaining is not None and remaining <= p["gum_final_dist"]
+            return not ahead
         if kind == CAKE:  # Homing: any kart ahead in range
             return bool(((z > 0) & (dist < p["cake_dist"])).any())
+        if kind == PLUNGER and p["plunger_dist"] > 0:  # At once, at any kart ahead
+            return bool(((z > 0) & (dist < p["plunger_dist"])).any())
         if kind in (BOWLING, PLUNGER):  # Straight shots
+            if p["shot_dist"] > 0:  # Any kart ahead, not only one exactly in line
+                return bool(((z > 0) & (z < p["shot_dist"]) & (np.abs(x) < p["shot_width"])).any())
             return in_cone
         if kind == ZIPPER:  # Speed boost: at once (zipper_now) or on a straight
             return bool(p["zipper_now"]) or straight
         if kind == SWATTER:
             return bool((dist < p["swatter_dist"]).any())
         if kind in (RUBBERBALL, PARACHUTE, ANVIL):  # Hit the leader / karts ahead: useless when leading
-            return ahead
+            if p["ball_view"] > 0:
+                ahead = bool(((z > 0) & (dist < p["ball_view"])).any())
+            return ahead or bool(p["lead_items"])  # lead_items: leading -> use it up to free the slot
         if kind == SWITCH:
-            return True
+            if not p["smart_switch"]:
+                return True
+            self.switch_held += 1
+            if self.switch_held > p["switch_max_hold"]:
+                self.switch_held = 0
+                return True
+            items = np.asarray(obs.get("items_position", []), dtype=np.float64).reshape(-1, 3)
+            types = np.asarray(obs.get("items_type", []), dtype=np.int64).reshape(-1)
+            n = min(len(items), len(types))
+            ix, iz, it = items[:n, 0], items[:n, 2], types[:n]
+            # Never: an item box on our own path just ahead (it would become a banana in front of us)
+            if ((it == BONUS_BOX) & (iz > 0) & (iz < 15) & (np.abs(ix) < 2.5)).any():
+                return False
+            # A banana on our path ahead -> it becomes a box for us
+            if ((it == 1) & (iz > 0) & (iz < 20) & (np.abs(ix) < 2.5)).any():
+                self.switch_held = 0
+                self.chase_box = 10  # It becomes a box: go and get it
+                return True
+            # An item box just ahead of a kart ahead of us -> it becomes a banana in front of it
+            for kx, kz in zip(x, z):
+                if 0 < kz < 40 and (((it == BONUS_BOX) & (iz > kz) & (iz < kz + 15) & (np.abs(ix - kx) < 3)).any()):
+                    self.switch_held = 0
+                    return True
+            return False
         return in_cone  # Unknown item: v1's rule
 
     def unstick(self, obs, action, speed: float):
@@ -554,7 +674,7 @@ class NewDriver:
         backwards = float(np.linalg.norm(direction)) > MIN_SEGMENT and direction[1] < -0.5 * float(np.linalg.norm(direction))
         self.wrong_way_steps = self.wrong_way_steps + 1 if backwards else 0
         stuck = (len(self.distances) == p["stuck_window"] and distance > 5.0
-                 and max(self.distances) - min(self.distances) < 0.5)
+                 and max(self.distances) - min(self.distances) < p["stuck_progress"])
         if self.offroad_steps >= p["offroad_steps"] or self.wrong_way_steps >= p["wrong_way_steps"] or stuck:
             action["rescue"] = True
             self.rescues += 1

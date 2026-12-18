@@ -77,7 +77,27 @@
    "drift_tap": 1,
    "drift_min_curv": 0.020836988674355468,
    "drift_min_steer": 0.29487761130811563
-  }
+  },
+  "zones": [
+   {
+    "start": 179.3,
+    "end": 182.5,
+    "lateral": -2.54,
+    "gap": 3.0
+   },
+   {
+    "start": 391.0,
+    "end": 391.9,
+    "lateral": -1.48,
+    "gap": 3.0
+   },
+   {
+    "start": 973.6,
+    "end": 978.1,
+    "lateral": -2.36,
+    "gap": 3.0
+   }
+  ]
  },
  "candela_city": {
   "length": 1087.68,
@@ -154,7 +174,21 @@
    "drift_tap": 1,
    "drift_min_curv": 0.01216805608402596,
    "drift_min_steer": 0.20740700439559007
-  }
+  },
+  "zones": [
+   {
+    "start": 1329.1,
+    "end": 1329.1,
+    "lateral": 10.51,
+    "gap": 3.0
+   },
+   {
+    "start": 1386.3,
+    "end": 1386.3,
+    "lateral": -8.59,
+    "gap": 3.0
+   }
+  ]
  },
  "cornfield_crossing": {
   "length": 1263.84,
@@ -194,7 +228,15 @@
    "drift_tap": 0,
    "drift_min_curv": 0.013478476562533169,
    "drift_min_steer": 0.1971214383351746
-  }
+  },
+  "zones": [
+   {
+    "start": 588.9,
+    "end": 590.3,
+    "lateral": -2.49,
+    "gap": 3.0
+   }
+  ]
  },
  "fortmagma": {
   "length": 1086.1,
@@ -234,7 +276,21 @@
    "drift_tap": 3,
    "drift_min_curv": 0.016077304020528507,
    "drift_min_steer": 0.44405587133342295
-  }
+  },
+  "zones": [
+   {
+    "start": 910.2,
+    "end": 912.1,
+    "lateral": 6.09,
+    "gap": 3.0
+   },
+   {
+    "start": 980.9,
+    "end": 981.6,
+    "lateral": 3.54,
+    "gap": 3.0
+   }
+  ]
  },
  "gran_paradiso_island": {
   "length": 1430.76,
@@ -277,12 +333,10 @@
   },
   "zones": [
    {
-    "start": 175.0,
-    "end": 215.0,
-    "lead": 0.0,
-    "tail": 0.0,
-    "target": -1.5,
-    "why": "palm pole + pedestrian at ~205 m right side"
+    "start": 271.6,
+    "end": 271.6,
+    "lateral": -2.82,
+    "gap": 3.0
    }
   ]
  },
@@ -364,7 +418,15 @@
    "drift_tap": 0,
    "drift_min_curv": 0.010643281176556215,
    "drift_min_steer": 0.2602787766065333
-  }
+  },
+  "zones": [
+   {
+    "start": 508.4,
+    "end": 508.4,
+    "lateral": 3.55,
+    "gap": 3.0
+   }
+  ]
  },
  "olivermath": {
   "length": 496.1,
@@ -444,7 +506,15 @@
    "drift_tap": 0,
    "drift_min_curv": 0.008065411319684851,
    "drift_min_steer": 0.10853088246199444
-  }
+  },
+  "zones": [
+   {
+    "start": 826.4,
+    "end": 828.1,
+    "lateral": -1.83,
+    "gap": 3.0
+   }
+  ]
  },
  "sandtrack": {
   "length": 1199.66,
@@ -484,7 +554,21 @@
    "drift_tap": 0,
    "drift_min_curv": 0.006574166230959729,
    "drift_min_steer": 0.14759491420543475
-  }
+  },
+  "zones": [
+   {
+    "start": 731.9,
+    "end": 739.6,
+    "lateral": -2.47,
+    "gap": 3.0
+   },
+   {
+    "start": 972.2,
+    "end": 974.2,
+    "lateral": -3.18,
+    "gap": 3.0
+   }
+  ]
  },
  "scotland": {
   "length": 1328.66,
@@ -524,7 +608,15 @@
    "drift_tap": 0,
    "drift_min_curv": 0.005140558352830347,
    "drift_min_steer": 0.15808106121229593
-  }
+  },
+  "zones": [
+   {
+    "start": 214.3,
+    "end": 214.3,
+    "lateral": -3.75,
+    "gap": 3.0
+   }
+  ]
  },
  "snowmountain": {
   "length": 1146.96,
@@ -644,7 +736,15 @@
    "drift_tap": 1,
    "drift_min_curv": 0.0145169829369858,
    "drift_min_steer": 0.16276858574930012
-  }
+  },
+  "zones": [
+   {
+    "start": 1482.9,
+    "end": 1490.4,
+    "lateral": 3.2,
+    "gap": 3.0
+   }
+  ]
  },
  "zengarden": {
   "length": 710.4,
@@ -684,6 +784,14 @@
    "drift_tap": 0,
    "drift_min_curv": 0.011117161089460901,
    "drift_min_steer": 0.18433963250004343
-  }
+  },
+  "zones": [
+   {
+    "start": 507.2,
+    "end": 507.2,
+    "lateral": 3.52,
+    "gap": 3.0
+   }
+  ]
  }
 }

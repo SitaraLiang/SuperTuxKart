@@ -1,4 +1,4 @@
-"""Tune the new driver's parameters (src/new_driver) with the cross-entropy method.
+"""Tune the new driver's parameters (src/expert_v2) with the cross-entropy method.
 
 Each generation: --population parameter sets are sampled from a Gaussian
 (in [0, 1] per parameter, mapped to the bounds of SEARCH); each drives the
@@ -29,12 +29,12 @@ Run from the repository root:
     uv run python scripts/cem_driver.py --mode race --generations 1 --population 4 --tracks-per-gen 2 --final-seeds 0   # smoke test
     uv run python scripts/cem_driver.py --mode race --tracks-per-gen 10                                     # arena format
     uv run python scripts/cem_driver.py --mode race --tracks-per-gen 10 --opponents                         # vs 3 AI karts
-    uv run python scripts/cem_driver.py --mode race --search traffic --init src/new_driver/best_params.json \
-        --tracks-per-gen 17 --opponents archive/src/new_driver_v1 archive/src/expert_team4   # traffic only, vs v1 (ref) + team4 + 1 AI
+    uv run python scripts/cem_driver.py --mode race --search traffic --init src/expert_v2/best_params.json \
+        --tracks-per-gen 17 --opponents src/expert_v1 src/expert_team4   # traffic only, vs v1 (ref) + team4 + 1 AI
 
 Outputs in results/cem_driver/<timestamp>/: history.csv (per generation),
 candidates.csv (every set and its score), mean_genXX.json, best_params.json.
-Use: cp results/cem_driver/<run>/best_params.json src/new_driver/  (pystk2 race),
+Use: cp results/cem_driver/<run>/best_params.json src/expert_v2/  (pystk2 race),
 or --expert-team new:results/cem_driver/<run>/best_params.json (DAgger).
 """
 
@@ -57,7 +57,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from new_driver.driver import PARAMS, NewDriver  # noqa: E402
+from expert_v2.driver import PARAMS, NewDriver  # noqa: E402
 from stk_common import DEFAULT_COURSE_SRC  # noqa: E402
 from stk_common.envs import MAX_EPISODE_STEPS  # noqa: E402
 from stk_common.evaluation import write_json  # noqa: E402
@@ -235,8 +235,8 @@ def score_sets(pool: Pool, sets: list, races: list) -> list[dict]:
     return scored
 
 
-NEW_DRIVER_DIR = ROOT / "src" / "new_driver"
-DEFAULT_OPPONENTS = [ROOT / "archive" / "src" / "expert_team4", ROOT / "src" / "dagger_hybrid",
+NEW_DRIVER_DIR = ROOT / "src" / "expert_v2"
+DEFAULT_OPPONENTS = [ROOT / "src" / "expert_team4", ROOT / "src" / "dagger_hybrid",
                      ROOT / "src" / "dagger_baseline"]
 PYSTK2 = Path(sys.executable).parent / "pystk2"
 
@@ -331,7 +331,7 @@ def main():
     tracks = list(ARENA_TRACKS)
     n_elite = max(1, int(round(args.elite_frac * args.population)))
     if args.init is not None:
-        from new_driver.driver import load_params
+        from expert_v2.driver import load_params
         start = {**PARAMS, **load_params(args.init)}
         print(f"Starting from {args.init}", flush=True)
     else:

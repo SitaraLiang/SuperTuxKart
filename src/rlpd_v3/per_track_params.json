@@ -274,7 +274,17 @@
    "drift_tap": 0,
    "drift_min_curv": 0.009759593178801844,
    "drift_min_steer": 0.1576627265843986
-  }
+  },
+  "zones": [
+   {
+    "start": 175.0,
+    "end": 215.0,
+    "lead": 0.0,
+    "tail": 0.0,
+    "target": -1.5,
+    "why": "palm pole + pedestrian at ~205 m right side"
+   }
+  ]
  },
  "hacienda": {
   "length": 1166.53,

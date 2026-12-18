@@ -1,7 +1,7 @@
 """Offline dataset for RLPD: the new drivers race in the training setup.
 
-Teacher per track: v2 (src/new_driver, tuned params) on --v2-tracks (where
-v2 beat v1 in both head-to-heads), v1 (archive/src/new_driver_v1, frozen) on the
+Teacher per track: v2 (src/expert_v2, tuned params) on --v2-tracks (where
+v2 beat v1 in both head-to-heads), v1 (src/expert_v1, frozen) on the
 others. 4 karts (the 3 others are the game's AI), max_paths 20, flattened-v0
 (the learner's observation), tracks in turn so that each gets the same number
 of races.
@@ -42,16 +42,16 @@ COLLECT_SEED_OFFSET = 900_000
 #: Tracks where v2 finished ahead of v1 on average in BOTH 102-race head-to-heads
 #: (results/driver_v2tuned_vs_v1 and results/v2race_vs_v1, 6 races per track each); v1 elsewhere
 DEFAULT_V2_TRACKS = ["black_forest", "candela_city", "cornfield_crossing", "snowtuxpeak"]
-V1_DIR = ROOT / "archive" / "src" / "new_driver_v1"
-V2_DIR = ROOT / "src" / "new_driver"
+V1_DIR = ROOT / "src" / "expert_v1"
+V2_DIR = ROOT / "src" / "expert_v2"
 ENV_NAME = "supertuxkart/flattened-v0"
 
 
 def teachers(v2_tracks):
     """{track: driver class, None: v1} for stk_common.experts.Expert."""
     sys.path.insert(0, str(V1_DIR.parent))
-    from new_driver.driver import NewDriver as V2, load_params as load_v2
-    from new_driver_v1.driver import NewDriver as V1, load_params as load_v1
+    from expert_v2.driver import NewDriver as V2, load_params as load_v2
+    from expert_v1.driver import NewDriver as V1, load_params as load_v1
 
     v1 = functools.partial(V1, params=load_v1(V1_DIR / "best_params.json"))
     v2 = functools.partial(V2, params=load_v2(V2_DIR / "best_params.json"))
